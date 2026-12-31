@@ -1,4 +1,7 @@
 #include "context.hpp"
+#ifdef OKUREAD_USE_AMD
+#include "../amd/d3d_drain.hpp"
+#endif
 #include <dxgi1_6.h>
 #include <algorithm>
 #include <cstring>
@@ -136,7 +139,7 @@ void Buffer::download(void* data, std::size_t bytes, std::size_t offset) const {
     else ctx_->download(*this, data, bytes, offset);
 }
 
-Context::Context(DeviceFilter accept) {
+Context::Context(const DeviceFilter& accept, std::uint32_t preferred_vendor, const BeginDiscovery& begin) {
     ComPtr<IDXGIFactory6> factory;
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))))
         throw NoDeviceError("DXGI 1.6 is unavailable.");
@@ -145,10 +148,14 @@ Context::Context(DeviceFilter accept) {
              i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(adapter.ReleaseAndGetAddressOf()))); ++i) {
         DXGI_ADAPTER_DESC1 desc{};
         ComPtr<ID3D12Device> device;
-        if (FAILED(adapter->GetDesc1(&desc)) || !is_hardware(desc) ||
-            FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) ||
-            !supports_shader_model_6(device.Get()) || (accept && !accept(device.Get())))
+        if (FAILED(adapter->GetDesc1(&desc)) || !is_hardware(desc)) continue;
+        if (preferred_vendor && desc.VendorId != preferred_vendor) break;
+        if (preferred_vendor && begin) begin(desc.AdapterLuid);
+        if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) ||
+            !supports_shader_model_6(device.Get()) || (accept && !accept(device.Get()))) {
+            if (preferred_vendor) break;
             continue;
+        }
         D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
         (void)device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture));
         info_ = {to_utf8(desc.Description), desc.VendorId, desc.DeviceId,
@@ -157,7 +164,8 @@ Context::Context(DeviceFilter accept) {
         device_ = std::move(device);
         break;
     }
-    if (!device_) throw NoDeviceError("No hardware Direct3D 12 adapter with Shader Model 6.0 was found.");
+    if (!device_) throw NoDeviceError(accept ? "No compatible hardware Direct3D 12 adapter was found."
+                                              : "No hardware Direct3D 12 adapter with Shader Model 6.0 was found.");
 
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
     queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -214,18 +222,9 @@ void Context::check(HRESULT result, const char* operation) const {
     throw_hr(result, operation);
 }
 
-Buffer Context::create_storage_buffer(std::uint64_t bytes, bool host_visible) const {
+namespace {
+D3D12_RESOURCE_DESC storage_desc(std::uint64_t bytes) {
     if (bytes > std::numeric_limits<std::uint64_t>::max() - 3) throw std::bad_alloc{};
-    if (bytes == 0) bytes = 4;
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    if (host_visible) {
-        // READBACK heaps forbid UAVs. This custom heap is the same cached
-        // system memory with shader access.
-        heap.Type = D3D12_HEAP_TYPE_CUSTOM;
-        heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
-        heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-    }
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     desc.Width = (bytes + 3) & ~std::uint64_t{3}; // raw UAVs address whole dwords
@@ -235,9 +234,63 @@ Buffer Context::create_storage_buffer(std::uint64_t bytes, bool host_visible) co
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return desc;
+}
+} // namespace
 
+// Placed buffers use disjoint, aligned ranges of one new heap. A model can
+// hold its resource past the end of a page. Keep the heap alive with each
+// resource, including any references held by a compiled graph.
+std::vector<Buffer> Context::try_create_storage_group(std::span<const std::uint64_t> sizes) const {
+    constexpr GUID owner{0x01a2b58b, 0x3e9c, 0x72be, {0x9c, 0x51, 0x0c, 0x82, 0x17, 0xc2, 0xe2, 0xe1}};
+    D3D12_HEAP_DESC desc{};
+    desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    std::vector<std::uint64_t> offsets;
+    offsets.reserve(sizes.size());
+    for (const auto bytes : sizes) {
+        if (!bytes) return {};
+        const auto buffer = storage_desc(bytes);
+        const auto info = device_->GetResourceAllocationInfo(0, 1, &buffer);
+        if (info.SizeInBytes < buffer.Width || !info.Alignment || desc.SizeInBytes % info.Alignment ||
+            info.SizeInBytes >= std::numeric_limits<std::uint64_t>::max() - desc.SizeInBytes)
+            return {};
+        offsets.push_back(desc.SizeInBytes);
+        desc.SizeInBytes += info.SizeInBytes;
+    }
+
+    ComPtr<ID3D12Heap> heap;
+    if (sizes.empty() || FAILED(device_->CreateHeap(&desc, IID_PPV_ARGS(&heap)))) return {};
+    std::vector<Buffer> buffers;
+    buffers.reserve(sizes.size());
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        const auto buffer = storage_desc(sizes[i]);
+        ComPtr<ID3D12Resource> resource;
+        if (FAILED(device_->CreatePlacedResource(heap.Get(), offsets[i], &buffer, D3D12_RESOURCE_STATE_COMMON,
+                                                 nullptr, IID_PPV_ARGS(&resource))) ||
+            FAILED(resource->SetPrivateDataInterface(owner, heap.Get())))
+            return {};
+        buffers.push_back(Buffer(this, std::move(resource), sizes[i], nullptr));
+    }
+    return buffers;
+}
+
+Buffer Context::create_storage_buffer(std::uint64_t bytes, bool host_visible, bool shared) const {
+    if (shared && host_visible) throw std::invalid_argument("Shared tensors require a device heap.");
+    if (bytes == 0) bytes = 4;
+    const auto desc = storage_desc(bytes);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (host_visible) {
+        // READBACK heaps forbid UAVs. This custom heap is the same cached
+        // system memory with shader access.
+        heap.Type = D3D12_HEAP_TYPE_CUSTOM;
+        heap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+        heap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    }
     ComPtr<ID3D12Resource> resource;
-    check(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+    const auto flags = shared ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE;
+    check(device_->CreateCommittedResource(&heap, flags, &desc, D3D12_RESOURCE_STATE_COMMON,
                                            nullptr, IID_PPV_ARGS(&resource)), "CreateCommittedResource");
     void* mapped = nullptr;
     if (host_visible) check(resource->Map(0, nullptr, &mapped), "Resource::Map");
@@ -289,6 +342,9 @@ ComputePipeline Context::create_compute_pipeline(std::span<const std::uint8_t> d
 Context::Submission& Context::begin() const {
     // Prefer an idle slot, so a slot's grown staging buffer is reused.
     const auto completed = fence_->GetCompletedValue();
+#ifdef OKUREAD_USE_AMD
+    if (completed == UINT64_MAX) amd::detail::gpu_fault();
+#endif
     auto slot = std::find_if(submissions_.begin(), submissions_.end(),
                              [&](const Submission& s) { return s.fence_value <= completed; });
     if (slot == submissions_.end()) {
@@ -318,8 +374,17 @@ std::byte* Context::reserve_staging(Submission& submission, std::uint64_t bytes)
 }
 
 std::uint64_t Context::signal() const {
+#ifdef OKUREAD_USE_AMD
+    const auto status = queue_->Signal(fence_.Get(), ++last_fence_value_);
+    if (FAILED(status)) {
+        amd::detail::drain_or_exit(queue_.Get(), fence_.Get(), last_fence_value_);
+        check(status, "CommandQueue::Signal");
+    }
+    return last_fence_value_;
+#else
     check(queue_->Signal(fence_.Get(), last_fence_value_ + 1), "CommandQueue::Signal");
     return ++last_fence_value_;
+#endif
 }
 
 void Context::submit(Submission& submission) const {
@@ -344,22 +409,56 @@ void Context::wait_for(std::uint64_t value) const {
     }
     bool late = false;
     if (!done) {
+#ifdef OKUREAD_USE_AMD
+        ResetEvent(event_); // a wait that timed out can still signal later
+        const auto status = fence_->SetEventOnCompletion(value, event_);
+        if (FAILED(status)) {
+            amd::detail::drain_or_exit(queue_.Get(), fence_.Get(), last_fence_value_);
+            check(status, "Fence::SetEventOnCompletion");
+        }
+        late = WaitForSingleObject(event_, 10'000) != WAIT_OBJECT_0;
+#else
         check(fence_->SetEventOnCompletion(value, event_), "Fence::SetEventOnCompletion");
         // Never unwind while the queue still references resources. The worker
         // watchdog owns the hard deadline if the queue cannot drain.
         late = WaitForSingleObject(event_, 10'000) != WAIT_OBJECT_0;
         if (late) WaitForSingleObject(event_, INFINITE);
+#endif
     }
+#ifdef OKUREAD_USE_AMD
+    // A stale event or removed device cannot authorize the release of
+    // resources that might still have pending HIP mappings.
+    const auto completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX) amd::detail::gpu_fault();
+    if (late || completed < value) {
+        amd::detail::drain_or_exit(queue_.Get(), fence_.Get(), last_fence_value_);
+        throw std::runtime_error("Direct3D 12 command completion could not be confirmed.");
+    }
+#else
     // Removal completes every fence with UINT64_MAX.
     if (fence_->GetCompletedValue() == std::numeric_limits<std::uint64_t>::max())
         check(DXGI_ERROR_DEVICE_REMOVED, "command execution");
     if (late) throw std::runtime_error("Direct3D 12 command execution timed out.");
+#endif
 }
 
 void Context::wait_idle() const {
     const std::scoped_lock lock(mutex_);
     wait_for(signal());
 }
+
+#ifdef OKUREAD_USE_AMD
+void Context::release_page_staging() const {
+    const std::scoped_lock lock(mutex_);
+    // The last upload may still be queued when cancellation interrupts
+    // analysis. A completed fence covers all slots, including idle ones.
+    wait_for(signal());
+    for (auto& slot : submissions_) {
+        slot.target.Reset();
+        slot.staging = {};
+    }
+}
+#endif
 
 void Context::upload(const Buffer& buffer, const void* data, std::size_t bytes, std::uint64_t offset) const {
     const std::scoped_lock lock(mutex_);

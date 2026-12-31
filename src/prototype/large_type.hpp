@@ -128,19 +128,39 @@ inline std::optional<NativeGrid> trial_grid(std::span<const Region> components,S
     return grid;
 }
 
+// Labels that a native pass missed, packed at double scale into detector
+// tensors. Each patch keeps real surrounding pixels, and owns only
+// detections centred on its label. A long line has no room in a sheet.
+struct Recheck { Region source,core,sheet; };
+inline std::optional<Recheck> recheck_patch(const Region& r,Size size,Size sheet) {
+    constexpr int context=20,reach=4;
+    const auto around=[&](int by) {
+        const int l=std::max(0,r.x-by),t=std::max(0,r.y-by);
+        return Region{l,t,std::min(size.width,r.x+r.width+by)-l,std::min(size.height,r.y+r.height+by)-t};
+    };
+    const auto source=around(context);
+    const Region patch{0,0,(2*source.width+31)/32*32,(2*source.height+31)/32*32};
+    if(patch.width>sheet.width || patch.height>sheet.height)return {};
+    return Recheck{source,around(reach),patch};
+}
+
 // Very small labels, such as single digits in a dense grid, can vanish at
 // native scale. Tiny has already found them. Compare its proposals with the
 // Medium detections as each native tile finishes, and stop trusting the
 // scale once too many have no detection of their own. The caller then reads
 // the whole page at a larger scale, as if this one had never been tried.
+// With a sheet, a few misses that fit there are only read once more, also
+// when they are a large part of the page. Of 173 trials on generated pages,
+// those better off at native scale missed up to 12 labels. Grids of single
+// digits, which need the larger scale, missed 32 or more.
 class NativeTrial {
 public:
-    static constexpr int miss_percent=9;
+    static constexpr int miss_percent=9,few=16;
     // A label this close to an inner tile edge is judged after the last
     // tile, when the neighbouring tile has read it too.
     static constexpr int margin=24;
 
-    explicit NativeTrial(std::span<const Region> components) {
+    explicit NativeTrial(std::span<const Region> components,Size page={},Size sheet={}):page_(page),sheet_(sheet) {
         labels_.reserve(components.size());
         // A digit such as 1 is only a few pixels wide.
         for(const auto& r:components)
@@ -178,10 +198,11 @@ public:
             auto& a=out[i];const auto b=out[j];
             const int overlap=std::min(a.y+a.height,b.y+b.height)-std::max(a.y,b.y);
             const int gap=b.x-(a.x+a.width);
+            const int top=std::min(a.y,b.y),bottom=std::max(a.y+a.height,b.y+b.height);
+            const Region both{a.x,top,std::max(a.x+a.width,b.x+b.width)-a.x,bottom-top};
             if(2*overlap>=std::min(a.height,b.height) && gap<=std::max(a.height,b.height) &&
-               std::max(a.height,b.height)<=2*std::min(a.height,b.height)) {
-                const int top=std::min(a.y,b.y),bottom=std::max(a.y+a.height,b.y+b.height);
-                a={a.x,top,std::max(a.x+a.width,b.x+b.width)-a.x,bottom-top};
+               std::max(a.height,b.height)<=2*std::min(a.height,b.height) && (fits(both) || !fits(a) || !fits(b))) {
+                a=both;
                 out.erase(out.begin()+j);j=i+1;
             } else ++j;
         }
@@ -197,14 +218,18 @@ private:
             label.judged=true;
             ++judged_;
             missed_+=!label.found;
+            unfit_+=!label.found && !fits(label.box);
         }
+        if(missed_<=few && !unfit_)return true;
         // Do not finish a pass that is well over the limit so far. Pages
         // that fail in the end almost always show it in the first tile.
         if(missed_>=8 && missed_*200>judged_*3*miss_percent)return false;
         return missed_*100<=int(labels_.size())*miss_percent;
     }
+    [[nodiscard]] bool fits(const Region& r) const {return sheet_.width>0 && recheck_patch(r,page_,sheet_);}
     std::vector<Label> labels_;
-    int judged_{},missed_{};
+    Size page_{},sheet_{};
+    int judged_{},missed_{},unfit_{};
 };
 
 // Avoid slicing through aligned text. This changes neither the source
@@ -283,22 +308,10 @@ inline Region source_box(gpu::DetectorRegion tile) {
     return {at(r.x),at(r.y),at(r.x+r.width)-at(r.x),at(r.y+r.height)-at(r.y)};
 }
 
-// Labels that a native pass missed, packed at double scale into detector
-// tensors of the page's own tile shape. Each patch keeps real surrounding
-// pixels, and owns only detections centred on its label.
-struct Recheck { Region source,core,sheet; };
 inline std::vector<std::vector<Recheck>> recheck_sheets(std::span<const Region> labels,Size size,int width,int height) {
-    constexpr int context=20,reach=4,most=48;
+    constexpr int most=48;
     std::vector<Recheck> patches;
-    for(const auto& r:labels) {
-        const auto around=[&](int by) {
-            const int l=std::max(0,r.x-by),t=std::max(0,r.y-by);
-            return Region{l,t,std::min(size.width,r.x+r.width+by)-l,std::min(size.height,r.y+r.height+by)-t};
-        };
-        const auto source=around(context);
-        const Region sheet{0,0,(2*source.width+31)/32*32,(2*source.height+31)/32*32};
-        if(sheet.width<=width && sheet.height<=height)patches.push_back({source,around(reach),sheet});
-    }
+    for(const auto& r:labels)if(const auto patch=recheck_patch(r,size,{width,height}))patches.push_back(*patch);
     std::stable_sort(patches.begin(),patches.end(),[](const Recheck& a,const Recheck& b){return a.sheet.height>b.sheet.height;});
     std::vector<std::vector<Recheck>> sheets;
     int x{},y{},shelf{};

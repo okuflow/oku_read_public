@@ -31,8 +31,9 @@ int find_root(int i) {
     while (next != i) {
         int anc = atomicOr(labels[next], 0);
         atomicMin(labels[i], anc);
-        i = next;
-        next = anc;
+        if (anc == next) return next;
+        i = anc;
+        next = atomicOr(labels[i], 0);
     }
     return i;
 }
@@ -54,20 +55,16 @@ void join_nodes(int a, int b) {
 
 void main() {
     int i = int(gl_GlobalInvocationID.x);
-    if (i >= p.w * p.h) return;
+    if (i < p.w || i >= p.w * p.h) return;
     if (!member(i)) return;
+    // init links every member to one earlier neighbour if any. Among
+    // W, NW, N and NE all present neighbours are already connected via N
+    // when N is present. Without N, W and NW are adjacent to one another.
+    // The only possible gap is between that pair and NE. The member
+    // chose the west side first, so one union closes the gap.
     int x = i % p.w;
-    bool left = x > 0 && member(max(0, i - 1));
-    if (left) join_nodes(i, i - 1);
-    if (i < p.w) return;
-
-    // Horizontal links already connect adjacent members in the preceding
-    // row. A run of overlapping 2x2 squares needs just one vertical link.
+    if (x == 0 || x + 1 == p.w) return;
     int top = i - p.w;
-    if (member(top)) {
-        if (!left || !member(max(0, top - 1))) join_nodes(i, top);
-    } else {
-        if (x > 0 && member(max(0, top - 1))) join_nodes(i, top - 1);
-        if (x + 1 < p.w && member(top + 1)) join_nodes(i, top + 1);
-    }
+    if (member(top) || !member(top + 1)) return;
+    if (member(i - 1) || member(top - 1)) join_nodes(i, top + 1);
 }

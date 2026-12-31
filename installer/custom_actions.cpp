@@ -253,7 +253,7 @@ extern "C" __declspec(dllexport) UINT __stdcall InstallModels(MSIHANDLE session)
             if(!cancel_requested)cancel_requested=!pump(session);return cancel_requested;
         };
         if(!c.cuda_assets) {
-            status(session,L"Using the included models for DirectML, Vulkan and CPU. No CUDA download is needed.");
+            status(session,L"Using the included models. No CUDA download is needed.");
             if(c.save_extra_models)Transaction::begin(c.root,c.id).save_extra_models(c.extra_models);
             return;
         }
@@ -270,7 +270,7 @@ extern "C" __declspec(dllexport) UINT __stdcall InstallModels(MSIHANDLE session)
         }
         if(!supported) {
             cancelled(cancel);
-            status(session,L"CUDA is unavailable. Using the included models for DirectML, Vulkan and CPU.");
+            status(session,L"CUDA is unavailable. Using the included models.");
             MsiRecord record(0);
             MsiRecordSetStringW(record.value,0,L"OkuRead setup: CUDA preflight declined before download.");
             if(!message(session,INSTALLMESSAGE_INFO,record.value))throw Cancelled{};

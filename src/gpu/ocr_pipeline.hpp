@@ -2,9 +2,21 @@
 // Device-resident OCR. Both platforms share tile coverage, retry, token,
 // geometry and snapshot policies. The inference API is selected at build time.
 #include "dictionary.hpp"
-#if defined(OKUREAD_USE_DIRECTML) || defined(OKUREAD_USE_CPU)
-#define OKUREAD_USE_ORT 1
+#if defined(OKUREAD_USE_D3D12) || defined(OKUREAD_USE_CPU)
+#define OKUREAD_BATCHED_INFERENCE 1
+#ifdef OKUREAD_USE_AMD
+#include "../amd/engine.hpp"
+#include <future>
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+#include "../amd/layout_scan.hpp"
+#include "../amd/tile_window.hpp"
+#endif
+#else
 #include "engine.hpp"
+#endif
+#ifdef OKUREAD_BENCH_WINML_CGC
+#include "winml_cgc_engine.hpp"
+#endif
 #else
 #include "ncnn_engine.hpp"
 #endif
@@ -26,7 +38,11 @@
 
 namespace okuread::gpu_ocr {
 
-#ifdef OKUREAD_USE_ORT
+#ifdef OKUREAD_USE_AMD
+using InferenceEngine = amd::Engine;
+#elif defined(OKUREAD_BENCH_WINML_CGC)
+using InferenceEngine = bench::CgcEngine;
+#elif defined(OKUREAD_BATCHED_INFERENCE)
 using InferenceEngine = backend::Engine;
 #else
 using InferenceEngine = vulkan::NcnnEngine;
@@ -49,12 +65,20 @@ struct OcrTiming {
 struct OcrPageResult {
     std::vector<prototype::Word> words;
     std::string reading_text;
-    int detector_calls{};     // tiles inferred, including overflow splits
+    int detector_calls{};     // worker telemetry, includes Tiny proposals on HIP only
     int detector_tiles{};
-    int recognizer_calls{};   // crops inferred, including directional retries
+    int recognizer_calls{};   // active input rows, including packed labels and retries
     int detector_batches{};   // groups of tiles recorded and waited for together
-    int recognizer_batches{}; // groups of crops recorded and waited for together
+    int recognizer_batches{}; // model calls, possibly sharing a readback fence
     OcrTiming timing;
+    // Per-model counts for accuracy tools. Include discarded trials and
+    // proposals without changing older workers' wire telemetry.
+    int tiny_tiles{};
+    int small_rows{};
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    amd::layout::Route layout{amd::layout::Route::standard};
+    int uniform_tiles_skipped{};
+#endif
 };
 
 // Thrown between GPU submissions once the caller's cancellation callback
@@ -63,7 +87,7 @@ struct OcrCancelled : std::runtime_error {
     OcrCancelled() : std::runtime_error("OCR was cancelled.") {}
 };
 
-#ifdef OKUREAD_USE_ORT
+#ifdef OKUREAD_BATCHED_INFERENCE
 struct OcrPipelineConfig {
     std::filesystem::path detector, tiny_detector, recognizer, small_recognizer, dictionary;
     unsigned budget_mib{1536};
@@ -123,7 +147,24 @@ void load_ncnn_manifest(const std::filesystem::path& manifest_path,
 #endif
 class OcrPipeline {
 public:
+#ifdef OKUREAD_USE_AMD
+    // Single-use inputs. Only pinned model bytes can be read off-thread.
+    // Futures join on failure and propagate verification errors on get().
+    class ModelReads {
+    public:
+        explicit ModelReads(const OcrPipelineConfig& config);
+        static std::future<ModelReads> during_probe(const OcrPipelineConfig& config);
+
+    private:
+        friend class OcrPipeline;
+        ModelReads(const OcrPipelineConfig& config, std::launch recognizer_policy);
+        std::future<amd::VerifiedWeights> detector, recognizer, small, tiny;
+    };
+    explicit OcrPipeline(const OcrPipelineConfig& config, amd::Selection checked = {});
+    OcrPipeline(const OcrPipelineConfig& config, amd::Selection checked, ModelReads reads);
+#else
     explicit OcrPipeline(const OcrPipelineConfig& config);
+#endif
 
     // Device that analyze_buffer reads from. Buffers created on it must be
     // destroyed before this pipeline. inference uses the same queue, so
@@ -131,11 +172,15 @@ public:
     [[nodiscard]] const Context& context() const noexcept { return ctx_; }
 #ifndef OKUREAD_USE_CPU
     [[nodiscard]] const backend::DeviceInfo& compute_device() const noexcept { return ctx_.device_info(); }
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_D3D12
     // The command loop owns this pipeline. Update only between reads.
     void set_budget(unsigned mib) noexcept { budget_mib_ = mib; }
     void prepare_screen(int width, int height);
     [[nodiscard]] bool trim_to_budget() noexcept;
+#ifdef OKUREAD_USE_AMD
+    [[nodiscard]] const amd::Session& hip_session() const noexcept { return hip_; }
+    void measure_hip() noexcept { hip_.measure = true; }
+#endif
 #else
     [[nodiscard]] const std::string& inference_device() const noexcept { return detector_.device_name(); }
     [[nodiscard]] const std::string& det_param_sha256() const noexcept { return detector_.param_sha256(); }
@@ -170,7 +215,7 @@ private:
         double ms_per_unit{};
         [[nodiscard]] bool known() const noexcept { return ms_per_unit > 0.0; }
         [[nodiscard]] bool allows(double units) const noexcept;
-        void observe(double units, double ms) noexcept;
+        void observe(const InferenceEngine& model, double units, double ms) noexcept;
     };
     struct Page;
     [[nodiscard]] OcrPageResult analyze_locked(const Buffer& pixels, int width, int height,
@@ -180,32 +225,61 @@ private:
     struct Tile;
     // Shared by all detector batches of one page.
     struct DetectorBuffers {
-        std::array<Buffer, 8> inputs, maps; // ONNX Runtime batches use the first of each
+        std::array<Buffer, 8> inputs, maps; // Contiguous batches use the first of each
         DetectScratch scratch;
     };
     std::size_t read_tiles(Page& page, InferenceEngine& model, Pacer& pace, DetectorBuffers& buffers,
                            std::span<Tile> tiles,
                            const std::function<void(std::span<const DetectPostJob>)>& post) const;
-    [[nodiscard]] std::vector<prototype::gpu::Region> propose(Page& page, DetectorBuffers& buffers) const;
+    [[nodiscard]] std::vector<prototype::gpu::Region> propose(Page& page, DetectorBuffers& buffers, int divisor = 1) const;
     [[nodiscard]] bool read_layout(Page& page, DetectorBuffers& buffers, std::deque<Tile>& tiles,
                                    prototype::large_type::NativeTrial* trial) const;
     void detect(Page& page) const;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    [[nodiscard]] amd::layout::Route try_layout(Page& page) const;
+    int trim_tiles(Page& page, std::deque<Tile>& tiles, const std::vector<amd::layout::Bounds>* content) const; // returns how many blank tiles it dropped
+#endif
+#ifdef OKUREAD_USE_D3D12
+    struct RecognitionBuffers {
+        Buffer input, probs;
+        ArgmaxScratch scratch;
+    };
+    struct RecognizedRows {
+        std::size_t count;
+        int steps, classes;
+        ArgmaxResult scores;
+    };
+    [[nodiscard]] RecognizedRows read_recognition_group(
+        Page& page, InferenceEngine& model, Pacer& pace, const QuadBuffer& quads,
+        RecognitionBuffers& buffers, std::size_t begin, std::size_t remaining, int width) const;
+#endif
     void recognize(Page& page) const;
 
     mutable std::mutex mutex_; // one analysis at a time per device queue
-#ifdef OKUREAD_USE_ORT
+#ifdef OKUREAD_BATCHED_INFERENCE
     unsigned budget_mib_{};
 #endif
     mutable Pacer detector_pace_;
     mutable Pacer recognizer_pace_;
     mutable Pacer small_pace_;
     mutable Pacer tiny_pace_;
-#ifndef OKUREAD_USE_ORT
+#ifndef OKUREAD_BATCHED_INFERENCE
     std::shared_ptr<NcnnRuntime> runtime_; // owns the VkDevice ctx_ borrows
 #endif
     std::uint64_t max_buffer_range_{};
+#ifdef OKUREAD_USE_AMD
+    amd::Selection selection_; // driver outlives shared resources and queues
+#endif
     Context ctx_;
     OcrKernels kernels_;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    amd::layout::Scanner scanner_{ctx_};
+    // An empty shader binding only. No mask or page can write to it.
+    const PrivacyBuffer no_masks_{kernels_.upload_privacy(std::span<const Rect>{})};
+#endif
+#ifdef OKUREAD_USE_AMD
+    mutable amd::Session hip_;
+#endif
     mutable InferenceEngine detector_;
     mutable InferenceEngine recognizer_;
     // Optional with ncnn: null without their files.

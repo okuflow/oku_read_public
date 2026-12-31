@@ -16,10 +16,12 @@ class DirectMLPackageTests(unittest.TestCase):
     def test_worker_pins_and_staging(self):
         assets = expected_assets()
         ncnn = build_msi.ncnn_assets()
+        hip = build_msi.amd.amd_assets()
         hashes = [assets[path][1].encode("ascii") for path in build_msi.DIRECTML_GRAPHS]
         cpu_hashes = [assets[path][1].encode("ascii") for path in build_msi.CPU_GRAPHS]
         workers = {build_msi.DIRECTML_WORKER: b"\0".join(hashes), build_msi.CPU_WORKER: b"\0".join(cpu_hashes),
-                   build_msi.VULKAN_WORKER: ncnn[build_msi.NCNN_MANIFEST][1].encode("ascii")}
+                   build_msi.VULKAN_WORKER: ncnn[build_msi.NCNN_MANIFEST][1].encode("ascii"),
+                   build_msi.amd.WORKER: b"\0".join(sha.encode("ascii") for _, sha in hip.values())}
         build = Path("build folder")
         crt = Path("x64/Microsoft.VC145.CRT")
         copied = {}
@@ -39,12 +41,12 @@ class DirectMLPackageTests(unittest.TestCase):
             verify.reset_mock()
             copied.clear()
             build_msi.copy_offline_payload(build, copy, crt, None)
-            self.assertEqual(set(copied), {*assets, *ncnn, *workers, "msvcp140_1.dll", "vcomp140.dll",
+            self.assertEqual(set(copied), {*assets, *ncnn, *hip, *workers, "msvcp140_1.dll", "vcomp140.dll",
                                            "licenses/ncnn-LICENSE.txt"})
             self.assertEqual(copied["vcomp140.dll"][0], Path("x64/Microsoft.VC145.OpenMP/vcomp140.dll"))
-            for name, (_, sha) in (assets | ncnn).items():
+            for name, (_, sha) in (assets | ncnn | hip).items():
                 self.assertEqual(copied[name], (build / name, sha))
-            for name, pin in ncnn.items():
+            for name, pin in (ncnn | hip).items():
                 verify.assert_any_call(build / name, pin)
             verify.side_effect = ValueError("damaged conversion")
             with self.assertRaisesRegex(ValueError, "damaged conversion"):
@@ -56,17 +58,30 @@ class DirectMLPackageTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "damaged model"):
                     build_msi.copy_offline_payload(build, copy, crt, None)
 
+    def test_cgc_stays_out_of_installed_and_portable_payloads(self):
+        for name in ("oku_read_winml_cgc_accuracy.exe", "runtime/WinMLRuntimeCore.dll", "dxcgc.dll"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "CGC"):
+                build_msi.check_imports(name, ["kernel32.dll"], True)
+        for name, deps in (("oku_read.exe", ["winmlcgep.dll"]),
+                           (build_msi.DIRECTML_WORKER, ["onnxruntime.dll", "directml.dll", "winmlruntimecore.dll"])):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "CGC"):
+                build_msi.check_imports(name, deps, True)
+
     def test_worker_isolation(self):
         native = ["onnxruntime.dll", "directml.dll"]
         build_msi.check_imports(build_msi.DIRECTML_WORKER, native, True)
         build_msi.check_imports("oku_read_worker.exe", ["nvcuda.dll"], False)
         build_msi.check_imports(build_msi.CPU_WORKER, ["onnxruntime.dll"], True)
         build_msi.check_imports(build_msi.VULKAN_WORKER, ["vulkan-1.dll", "vcomp140.dll"], True)
+        build_msi.check_imports(build_msi.amd.WORKER, ["d3d12.dll", "dxgi.dll"], True)
         for worker, deps in ((build_msi.CPU_WORKER, native), (build_msi.CPU_WORKER, ["kernel32.dll"]),
                              (build_msi.CPU_WORKER, ["onnxruntime.dll", "nvcuda.dll"]),
                              (build_msi.VULKAN_WORKER, ["vulkan-1.dll", "ncnn.dll"]),
                              (build_msi.VULKAN_WORKER, ["vulkan-1.dll", "onnxruntime.dll"]),
-                             (build_msi.VULKAN_WORKER, ["vcomp140.dll"])):
+                             (build_msi.VULKAN_WORKER, ["vcomp140.dll"]),
+                             (build_msi.amd.WORKER, ["d3d12.dll", "amdhip64_7.dll"]),
+                             (build_msi.amd.WORKER, ["d3d12.dll", "onnxruntime.dll"]),
+                             (build_msi.amd.WORKER, ["d3d12.dll", "nvcuda.dll"])):
             with self.subTest(worker=worker, deps=deps), self.assertRaises(ValueError):
                 build_msi.check_imports(worker, deps, True)
         for dependency in ("nvcuda.dll", "nvinfer_11.dll", "ncnn.dll", "vulkan-1.dll", "python311.dll"):
@@ -83,12 +98,17 @@ class DirectMLPackageTests(unittest.TestCase):
         for mode in ("hybrid", "cuda", "x64", "arm64", "spark"):
             msi = mode in ("hybrid", "cuda", "spark")
             flags = dict(BUILD_INSTALLER=msi, ENABLE_CUDA=msi, ENABLE_DIRECTML=mode != "cuda",
-                         ENABLE_VULKAN=mode in ("hybrid", "x64"))
+                         ENABLE_VULKAN=mode in ("hybrid", "x64"), ENABLE_AMD=mode in ("hybrid", "x64"))
+            if flags["ENABLE_AMD"]:
+                flags["AMD_ADAPTIVE_LAYOUT"] = True
             if msi:
                 flags["TENSORRT_RTX"] = mode == "spark"
             cache = base + "".join(f"OKUREAD_{key}:BOOL={'ON' if flag else 'OFF'}\n" for key, flag in flags.items())
             kwargs = dict(portable=not msi, cuda_only=mode == "cuda", arch="arm64" if mode in ("arm64", "spark") else "x64")
             build_msi.check_layout(cache, "1.2.3", **kwargs)
+            amd, other = ("ON", "OFF") if flags["ENABLE_AMD"] else ("OFF", "ON")
+            with self.assertRaisesRegex(ValueError, "OKUREAD_ENABLE_AMD=" + amd):
+                build_msi.check_layout(cache.replace("ENABLE_AMD:BOOL=" + amd, "ENABLE_AMD:BOOL=" + other), "1.2.3", **kwargs)
             for key in ("INSTALLED_LAYOUT", *flags):
                 with self.subTest(mode=mode, key=key), self.assertRaises(ValueError):
                     build_msi.check_layout(cache.replace(key + ":", key + "_MISSING:"), "1.2.3", **kwargs)
@@ -116,7 +136,8 @@ class DirectMLPackageTests(unittest.TestCase):
             self.assertTrue({build_msi.CPU_WORKER, build_msi.DIRECTML_WORKER, *expected_assets(arch)} <= names)
             self.assertFalse(names.intersection((*build_msi.MSI_PROGRAMS, "vulkan-1.dll", "oku_read_setup_actions.dll")))
             self.assertFalse(any(name.startswith(("setup/", "runtime/")) or name.endswith(".lnk") for name in names))
-            for name in (build_msi.VULKAN_WORKER, "vcomp140.dll", "licenses/ncnn-LICENSE.txt", *build_msi.ncnn_assets()):
+            for name in (build_msi.VULKAN_WORKER, "vcomp140.dll", "licenses/ncnn-LICENSE.txt", *build_msi.ncnn_assets(),
+                         build_msi.amd.WORKER, *build_msi.amd.amd_assets()):
                 self.assertEqual(name in names, arch == "x64")
         # A tiny in-memory fixture exercises content and membership checks.
         row = dict(path="fixture", bytes=3, sha256=hashlib.sha256(b"abc").hexdigest())

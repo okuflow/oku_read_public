@@ -41,7 +41,7 @@ layout(set = 0, binding = 3, std430) buffer StatusBuf {
 };
 
 layout(push_constant) uniform Params {
-    int n;
+    int w, h;
     float threshold;
 } p;
 
@@ -53,10 +53,15 @@ bool is_finite_f(float v) {
     return !isnan(v) && !isinf(v);
 }
 
+bool member(int index) {
+    float value = prob[index];
+    return is_finite_f(value) && value > p.threshold;
+}
+
 void main() {
     uint lid = gl_LocalInvocationID.x;
     int i = int(gl_GlobalInvocationID.x);
-    bool inside = i < p.n;
+    bool inside = i < p.w * p.h;
     float value = inside ? prob[i] : 0.0;
     bool finite = is_finite_f(value);
     bool invalid = inside && (!finite || value < 0.0 || value > 1.0001);
@@ -64,12 +69,24 @@ void main() {
 
     if (inside) {
         bool is_active = finite && value > p.threshold;
-        labels[i] = is_active ? i : -1;
-        // Only an active pixel can become a root. All later passes
-        // check the count or label before reading any other field.
-        if (!is_active) {
-            comps[i].n = 0;
-        } else {
+        // The west pixel and the three pixels above precede i in row
+        // order. Link to one directly from the immutable probability map.
+        // If north is missing, choose the west side before northeast.
+        // The connect pass handles the remaining link across that gap.
+        int parent = -1;
+        if (is_active) {
+            parent = i;
+            int x = i % p.w;
+            int top = i - p.w;
+            if (top >= 0 && member(max(0, top))) parent = top;
+            else if (top >= 0 && x > 0 && member(max(0, top - 1))) parent = top - 1;
+            else if (x > 0 && member(max(0, i - 1))) parent = i - 1;
+            else if (top >= 0 && x + 1 < p.w && member(max(0, top + 1))) parent = top + 1;
+        }
+        labels[i] = parent;
+        // Unions only lower parent indices, so no other pixel needs a
+        // component record. Other slots can still contain an older map.
+        if (parent == i) {
             Component c;
             c.n = 0;
             c.score = 0.0;

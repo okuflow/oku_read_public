@@ -1,15 +1,17 @@
 # Run once per target in a fresh vcvarsall environment after portable_inputs.py.
-param([Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Arch)
+# -Amd builds the AMD, DirectML and CPU workers after portable_inputs.py --amd.
+param([Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Arch, [switch]$Amd)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if (!$env:OKUREAD_WORK_DIR -or $env:VSCMD_ARG_TGT_ARCH -ne $Arch) {
     throw "Set OKUREAD_WORK_DIR and initialize MSVC for $Arch."
 }
+if ($Amd -and $Arch -ne 'x64') { throw 'The AMD worker requires x64.' }
 $work = (Resolve-Path -LiteralPath $env:OKUREAD_WORK_DIR).Path.Replace('\', '/')
 $env:PATH = "$work/venv/Scripts;$env:PATH"
 $python = "$work/venv/Scripts/python.exe"
 $sdk = if ($Arch -eq 'arm64') { "$work/deps/directml-arm64" } else { "$work/deps/directml" }
-$build = "$work/build/$Arch"
+$build = "$work/build/$(if ($Amd) { 'amd' } else { $Arch })"
 & $python -B tools/directml/prepare.py --arch $Arch --sdk $sdk --models "$work/models"
 
 $options = @(
@@ -20,6 +22,22 @@ $options = @(
     "-DOKUREAD_GLSLC=$work/host/glslc.exe", "-DOKUREAD_SPIRV_CROSS=$work/host/spirv-cross.exe",
     "-DOKUREAD_DXC=$work/host/dxc.exe"
 )
+if ($Amd) {
+    # The build and these tests need no GPU. Tests that do report a skip.
+    # -k 0 lists every compiler error in one run.
+    cmake --preset msvc-amd @options -DOKUREAD_BUILD_TESTS=ON -DOKUREAD_INSTALLED_LAYOUT=OFF
+    cmake --build $build --parallel 4 -- -k 0
+    ctest --test-dir $build --show-only=json-v1 > "$build/catalog.json"
+    & tools/test_catalog.ps1 -Catalog "$build/catalog.json"
+    ctest --test-dir $build -L '^window-free$' --parallel 4 --no-tests=error --output-on-failure --output-junit "$build/results.xml"
+    $cases = ([xml](Get-Content -LiteralPath "$build/results.xml" -Raw)).testsuite.testcase
+    foreach ($test in 'amd_compile', 'amd_prepare', 'amd_hip_objects', 'amd_hip_no_device', 'cpu_worker_protocol') {
+        if (@($cases | Where-Object { $_.name -eq $test -and $_.status -eq 'run' }).Count -ne 1) {
+            throw "Required test did not run: $test"
+        }
+    }
+    exit 0
+}
 if ($Arch -eq 'x64') {
     cmake --preset msvc-directml @options -DOKUREAD_BUILD_TESTS=ON -DOKUREAD_INSTALLED_LAYOUT=OFF
     cmake --build $build --target oku_read_cpu_worker oku_read_cpu_kernel_tests oku_read_snapshot_decoder --parallel 4

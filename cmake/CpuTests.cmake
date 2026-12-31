@@ -22,6 +22,9 @@ if(WIN32)
 endif()
 
 add_executable(oku_read_tests ${okuread_cpu_test_sources})
+if(OKUREAD_ENABLE_AMD)
+  target_compile_definitions(oku_read_tests PRIVATE OKUREAD_HAS_AMD_WORKER=1)
+endif()
 target_include_directories(oku_read_tests PRIVATE src/prototype src/native src/reading)
 target_link_libraries(oku_read_tests PRIVATE oku_read_core oku_read_native_decoder)
 if(WIN32)
@@ -89,8 +92,18 @@ if(WIN32)
   set_tests_properties(setup_models PROPERTIES LABELS "headless;window-free" TIMEOUT 30)
   add_test(NAME prototype_native_snapshot_decoder_self_test COMMAND oku_read_snapshot_decoder --self-test)
   set_tests_properties(prototype_native_snapshot_decoder_self_test PROPERTIES LABELS "headless;window-free" TIMEOUT 15)
+  set(_okuread_pe_options)
+  if(CMAKE_CROSSCOMPILING AND NOT CMAKE_HOST_WIN32)
+    find_program(OKUREAD_LLVM_READOBJ NAMES llvm-readobj-21 llvm-readobj REQUIRED)
+    list(APPEND _okuread_pe_options --llvm-readobj "${OKUREAD_LLVM_READOBJ}")
+  endif()
+  set(_okuread_extra_bins)
+  if(OKUREAD_ENABLE_AMD)
+    list(APPEND _okuread_extra_bins --binary "$<TARGET_FILE:oku_read_amd_worker>")
+  endif()
   add_test(NAME independence_guard COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/check_independence.py"
     --root "${CMAKE_SOURCE_DIR}"
+    ${_okuread_pe_options} ${_okuread_extra_bins}
     --binary "$<TARGET_FILE:oku_read_tests>"
     --binary "$<TARGET_FILE:oku_read_ocr_policy_tests>"
     --binary "$<TARGET_FILE:oku_read_snapshot_decoder>"

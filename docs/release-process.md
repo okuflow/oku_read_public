@@ -37,9 +37,10 @@ prereleases unless explicitly chosen otherwise at dispatch.
 The release manifest describes actual local GPU evidence. GitHub-hosted CPU
 checks do not establish GPU OCR, capture, physical input, visible rendering or
 screen-reader speech. Never commit model weights or device engines. The hybrid
-MSI ships all four x64 workers. CPU and DirectML share the pinned ONNX
+MSI ships all five x64 workers. CPU and DirectML share the pinned ONNX
 Runtime. CPU uses FP32 graphs and DirectML uses mixed precision. Vulkan uses static ncnn with pinned
-models, app-local OpenMP and the system Vulkan loader. All three ship Medium, Small and Tiny and share
+models, app-local OpenMP and the system Vulkan loader. AMD HIP uses its own packed weights and the HIP
+runtime of the graphics driver. All four ship Medium, Small and Tiny and share
 the same dictionary. Setup can skip CUDA
 downloads when the CUDA probe declines. The CUDA-only package downloads the
 pinned Medium and optional Tiny/Small models even without an attached GPU.
@@ -58,6 +59,11 @@ downloads when Off; explicit `OKUREAD_EXTRA_MODELS=1` saves On and downloads. Va
 Turning Extra models On without the optional files retains silent Medium fallback.
 Re-run setup with `OKUREAD_EXTRA_MODELS=1`, or use Repair after saving On,
 to fetch the optional models.
+
+A release needs no Radeon as long as the AMD worker is the one that was last
+tested on a card. Run `python -B tools/amd/qualification.py check` first. The
+packagers and the release gate repeat this check and stop if the AMD worker
+changed ([how to test and record it](../tools/amd/README.md#test-on-a-radeon-and-release-without-one)).
 
 To prepare a release, finish local application and installed-layout qualification,
 build both installed-layout MSIs, and bind their hashes and qualified source files
@@ -96,7 +102,7 @@ manifest retains its original name. Verify the native machine types, CUDA
 images and extracted payload independently for each installer.
 
 Both Windows installers include offline DirectML and CPU models. Only the
-x64 packages include Vulkan. A Windows ARM64 system without a suitable
+x64 packages include Vulkan and AMD HIP. A Windows ARM64 system without a suitable
 NVIDIA driver skips CUDA setup. A native ARM64 installer run on a hosted
 Windows runner does not validate Spark graphics or CUDA hardware.
 
@@ -113,7 +119,7 @@ NVIDIA development machine with `linux-cuda` and `-DOKUREAD_LINUX_TENSORRT=ON`.
 
 Use separate installed-layout builds and output directories following the
 [Windows packaging commands](../installer/README.md#portable-zip).
-The x64 ZIP includes CPU, DirectML and Vulkan. The native ARM64 ZIP
+The x64 ZIP includes CPU, DirectML, Vulkan and AMD HIP. The native ARM64 ZIP
 includes CPU and DirectML. Both include app-local Visual C++ runtimes,
 offline models and notices. Neither contains CUDA, setup actions or shortcuts.
 

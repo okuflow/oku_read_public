@@ -26,7 +26,8 @@ struct UnsupportedError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// Not thread-safe. Engines that share a queue must not run concurrently.
+// Only one thread at a time per engine. Distinct engines may prepare
+// their own sessions together. All inference on a shared queue is serial.
 class Engine {
 public:
     static constexpr int max_detector_batch = 8;
@@ -55,6 +56,7 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     // Compile on cache miss without submitting any inference.
+    [[nodiscard]] bool has_graphs() const noexcept;
     void prepare(int batch, int height, int width);
 
     // Contiguous FP32 tensors starting at byte 0 of default-heap UAV buffers.

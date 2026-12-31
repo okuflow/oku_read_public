@@ -1,4 +1,4 @@
-"""Fetch and verify build-only inputs for the Windows portable CI job."""
+"""Fetch and verify build-only inputs for the portable Windows builds. No GPU is needed."""
 import argparse
 import hashlib
 import json
@@ -48,6 +48,8 @@ def unpack(package, output, names):
                         if member.isfile() and member.name in wanted:
                             (output / Path(member.name).name).write_bytes(bundle.extractfile(member).read())
                             wanted.remove(member.name)
+                            if not wanted:
+                                return
     if wanted:
         raise ValueError(f"Missing files in {package}: {sorted(wanted)}")
 
@@ -79,6 +81,29 @@ def tools(work):
     unpack(package, work / "crt", ["info/licenses/LICENSE.RTF", "Library/bin/msvcp140.dll",
                                    "Library/bin/msvcp140_1.dll", "Library/bin/msvcp140_atomic_wait.dll",
                                    "Library/bin/vcruntime140.dll"])
+
+
+def amd_compiler(work):
+    # The LLVM project's own Windows installer has no AMDGPU backend. These
+    # programs generate the same machine code as LLVM 21.1.8 on Linux.
+    for name, digest, files in (
+        ("clang-21-21.1.8-default_h60d8c9f_7.conda", "d3a9beb7a4808cf705493debea3de92569feb64f2179a6b31a1653ba8f2dfb62",
+         ["clang-21.exe"]),
+        ("lld-21.1.8-he13e66b_2.conda", "899e1e7e86f5df2e95a9bede6f79de7e2a4465c49bc68aca9fbc6893ef36db87",
+         ["ld.lld.exe"]),
+        ("llvm-tools-21.1.8-he5be12e_1.conda", "de8ea17ead9506c06136d1fc36f470df95fad2d39e8681e3e8d4ad0e6e2a909c",
+         ["llvm-objdump.exe"]),
+        ("zstd-1.5.7-h534d264_7.conda", "ca7daae4f218a11fab82cc2857f0ea518ec3f46acec60490485347a4c22c6b3e",
+         ["zstd.dll"]),
+        ("libzlib-1.3.2-hfd05255_3.conda", "0629c2cc0404d3bb29d6baa7b4ba62da80797015e86de050db81ea5a07050527",
+         ["zlib.dll"]),
+        ("libxml2-16-2.15.4-h8bf55de_2.conda", "1af34cd664a9c51875f6abc39b8cf51131f90572f704260a0c50e9e49c3e256d",
+         ["libxml2.dll"]),
+        ("libiconv-1.18-hc1393d2_3.conda", "35e04e3ddac7720fc7c550a1c9f998604299d6a7bd1f3ec9b2825d825061daa2",
+         ["iconv.dll", "charset.dll"]),
+    ):
+        package = fetch(f"{CONDA}/win-64/{name}", work / "downloads" / name, digest)
+        unpack(package, work / "host", ["Library/bin/" + file for file in files])
 
 
 def dictionary(config):
@@ -119,15 +144,20 @@ def models(folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", required=True, type=Path)
-    work = parser.parse_args().work.resolve()
+    parser.add_argument("--amd", action="store_true", help="also fetch the compiler for the AMD kernels")
+    args = parser.parse_args()
+    work = args.work.resolve()
     tools(work)
+    if args.amd:
+        amd_compiler(work)
     models(work / "models")
     for name, version in (("microsoft.ml.onnxruntime.directml", "1.24.4"), ("microsoft.ai.directml", "1.15.4")):
         archive = fetch(f"{NUGET}/{name}/{version}/{name}.{version}.nupkg",
                         work / "deps/directml" / (name + ".zip"), PACKAGES[name])
         arm = work / "deps/directml-arm64" / archive.name
         arm.parent.mkdir(parents=True, exist_ok=True)
-        arm.hardlink_to(archive)
+        if not arm.exists():
+            arm.hardlink_to(archive)
 
 
 if __name__ == "__main__":

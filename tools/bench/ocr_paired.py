@@ -140,9 +140,10 @@ def split_frames(payload, count):
         raise PairedError('Unexpected frame data')
 
 
-def run_round(result, programs, cases, payload, round_index, repeats, refresh, reverse, profile, identities):
+def run_round(result, programs, cases, payload, round_index, repeats, refresh, reverse, profile, identities,
+              *, diagnostics=None, request_timeout=180, candidate_env=None):
     """Keep both contexts resident but block after every read, including each per-case warm-up."""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('OKUREAD_TEST_')}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('OKUREAD_TEST_', 'OKUREAD_BENCH_WINML_'))}
     for key in ('NVIDIA_TF32_OVERRIDE', 'OKUREAD_UI_IMAGES', 'OKUREAD_OWNER_LATENCY_RUN', 'OKUREAD_COMPACT_RETRIES'):
         env.pop(key, None)
     env['OKUREAD_WORK_DIR'] = str(WORK)
@@ -152,7 +153,7 @@ def run_round(result, programs, cases, payload, round_index, repeats, refresh, r
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
     def request(worker, payload, index=None):
-        return executor.submit(exchange, worker, payload, index=index).result(timeout=180)
+        return executor.submit(exchange, worker, payload, index=index).result(timeout=request_timeout)
 
     try:
         for arm in order(round_index, 0, reverse):
@@ -162,14 +163,17 @@ def run_round(result, programs, cases, payload, round_index, repeats, refresh, r
                 args.append('--refresh')
             if profile:
                 args.append('--profile-recognition')
-            worker = workers[arm] = subprocess.Popen(args, cwd=exe.parent, env=env, stdin=subprocess.PIPE,
-                                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            child_env = {**env, **candidate_env} if arm == 'candidate' and candidate_env else env
+            worker = workers[arm] = subprocess.Popen(args, cwd=exe.parent, env=child_env, stdin=subprocess.PIPE,
+                                                     stdout=subprocess.PIPE,
+                                                     stderr=subprocess.DEVNULL if diagnostics is None else diagnostics[arm],
                                                      creationflags=subprocess.CREATE_NO_WINDOW)
             packets[arm] = bytearray(request(worker, payload[:8]))
         if packets['reference'][:272] != packets['candidate'][:272]:
             raise PairedError('Model plans or worker settings differ')
         for index, frame in enumerate(split_frames(payload, len(cases))):
-            if result['gpu_samples'][-1]['free_mib'] < 512:
+            # The portable worker supplies DXGI measurements instead of nvidia-smi.
+            if 'gpu_samples' in result and result['gpu_samples'][-1]['free_mib'] < 512:
                 raise PairedError('Free GPU memory dropped below the benchmark reserve')
             turn = order(round_index, index, reverse)
             pair = dict(index=index, first=turn[0], start=utc())
@@ -200,6 +204,8 @@ def run_round(result, programs, cases, payload, round_index, repeats, refresh, r
             if metrics != result['accuracy'][arm]:
                 raise PairedError('Accuracy changed during paired timing')
             data[arm] = {k: measure[k] for k in ('engine_launches', 'setup_ms', 'verified_refreshes') if k in measure}
+            if not repeats:
+                continue
             for case, pair in zip(cases, data['pairs'], strict=True):
                 values = measure['timing']['cases'][case.name]['samples_ns']
                 pair[arm] = [v[1] for v in values]

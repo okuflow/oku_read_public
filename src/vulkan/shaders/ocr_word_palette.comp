@@ -9,7 +9,12 @@ struct Frame { vec2 origin, along, down; int columns, rows; };
 layout(binding=0,std430) readonly buffer Screen { uint pixels[]; };
 layout(binding=1,std430) readonly buffer Frames { Frame frames[]; };
 layout(binding=2,std430) writeonly buffer Words { uint words[]; }; // ink, paper, 16 row masks
-layout(push_constant) uniform Params { int width, height; } p;
+layout(push_constant) uniform Params {
+    int width, height;
+#ifdef OKUREAD_RETRY_PALETTE
+    int retry, sample_count;
+#endif
+} p;
 shared uint samples[128];
 shared uint border[64];
 shared uint masks[16];
@@ -30,6 +35,64 @@ vec2 border_point(int i, Frame f) {
     if(i<48) return vec2(float(2*(i%24)+1)/48.0, i<24 ? edge.y : 1.0-edge.y);
     return vec2(i<56 ? edge.x : 1.0-edge.x, float(2*(i%8)+1)/16.0);
 }
+#ifdef OKUREAD_RETRY_PALETTE
+// Each group tests both backgrounds at once. The majority vote must run
+// in sample order. Keep that loop bounded at dispatch to avoid expanding
+// hundreds of iterations while the driver compiles the pipeline.
+shared uint background[2], best[2], evidence[2];
+void measure_colors(bool measure) {
+    uint lane=gl_LocalInvocationIndex;
+    if(measure && lane<2u) {
+        uint bg=0u;
+        int votes=0;
+        int count=clamp(p.sample_count,0,128) >> lane;
+        for(int j=0;j<count;++j) {
+            uint c=lane==0u ? samples[j] : border[j&63];
+            if(votes==0) bg=c;
+            votes+=diff(bg,c)<=10 ? 1 : -1;
+        }
+        background[lane]=bg;
+        best[lane]=0u;
+        evidence[lane]=0u;
+    }
+    memoryBarrierShared(); barrier();
+    uint color=samples[lane];
+    // On equal contrast the first sample wins, as in the serial scan.
+    if(measure) {
+        for(int k=0;k<2;++k) {
+            uint distance=uint(diff(background[k],color));
+            atomicMax(best[k],(distance<<7)|(127u-lane));
+        }
+    }
+    memoryBarrierShared(); barrier();
+    if(measure) {
+        for(int k=0;k<2;++k) {
+            uint fg=samples[127u-(best[k]&127u)];
+            int contrast=int(best[k]>>7);
+            int d=diff(background[k],color);
+            bool ink=k==0 ? diff(fg,color)<=24 : 2*d>=contrast;
+            bool agree=k==1 && lane<64u && diff(background[1],border[lane&63u])<=10;
+            // Three independent bytes. At most 128 votes in each.
+            atomicAdd(evidence[k],(agree ? 65536u : 0u)+(d<=10 ? 256u : 0u)+(ink ? 1u : 0u));
+        }
+    }
+    memoryBarrierShared(); barrier();
+    if(measure && lane==0u) {
+        s_ink=0u;
+        s_paper=0u;
+        for(int k=0;k<2;++k) {
+            int paper=int((evidence[k]>>8)&255u);
+            int minimum=k==0 ? 70 : max(24,100-2*int(evidence[1]>>16));
+            if(paper>=minimum && int(best[k]>>7)>=(k==0 ? 64 : 32) && (evidence[k]&255u)>=3u) {
+                s_ink=samples[127u-(best[k]&127u)];
+                s_paper=background[k];
+                break;
+            }
+        }
+    }
+    memoryBarrierShared(); barrier();
+}
+#else
 // Colors against the given paper, or zero below the required evidence.
 // Thin letters have few pixels in their full color. With evidence from the
 // border, pixels halfway to that color count as ink too.
@@ -68,15 +131,43 @@ void measure_colors() {
     s_ink=found.x;
     s_paper=found.y;
 }
+#endif
 void main() {
     uint i=gl_LocalInvocationIndex, word=gl_WorkGroupID.x;
     Frame f=frames[word];
+#ifdef OKUREAD_RETRY_PALETTE
+    if(i<64u) border[i]=sample_at(f,border_point(int(i),f));
+    if(i<16u) masks[i]=0u;
+    // On a failed measurement stagger the columns between rows, testing
+    // both halves of the word with the original border. Keep the result
+    // only on exact agreement. All lanes reach every barrier on all passes.
+    bool measure=true;
+    uvec2 previous=uvec2(0);
+    for(int pass=0;pass<3;++pass) {
+        if(measure) {
+            float phase=(float((i/16u)*5u%8u)+0.5)/8.0;
+            float u=pass==0 ? float(2u*(i%16u)+1u)/32.0 :
+                              (float(i%16u)+phase+float(pass-1)*16.0)/32.0;
+            samples[i]=sample_at(f,vec2(u,float(2u*(i/16u)+1u)/16.0));
+        }
+        memoryBarrierShared(); barrier();
+        measure_colors(measure);
+        if(pass==0) measure=p.retry!=0 && f.columns>=max(16,f.rows) && s_ink==s_paper;
+        if(measure && i==0u) {
+            uvec2 current=uvec2(s_ink,s_paper);
+            if(pass==2 && current!=previous) { s_ink=0u; s_paper=0u; }
+            previous=current;
+        }
+        memoryBarrierShared(); barrier();
+    }
+#else
     samples[i]=sample_at(f, vec2(float(2u*(i%16u)+1u)/32.0, float(2u*(i/16u)+1u)/16.0));
     if(i<64u) border[i]=sample_at(f, border_point(int(i),f));
     if(i<16u) masks[i]=0u;
     memoryBarrierShared(); barrier();
     if(i==0u) measure_colors();
     memoryBarrierShared(); barrier();
+#endif
     if(s_ink!=s_paper) {
         int limit=max(12, diff(s_ink,s_paper)/3);
         for(int row=int(i);row<f.rows;row+=128)

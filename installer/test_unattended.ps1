@@ -142,7 +142,7 @@ try {
     if(@(Get-ChildItem -LiteralPath (Join-Path $data 'engines') -Filter '*.plan' -ErrorAction SilentlyContinue).Count){throw 'Default installation prepared GPU engines.'}
   }
   if($mode -eq 'skip' -and (Get-Content -LiteralPath (Join-Path (Split-Path $assets) 'settings.txt') -Raw) -notmatch 'extra_models=0'){throw 'Skip preference missing.'}
-  if(@(Get-Process -Name 'oku_read','oku_read_worker','oku_read_directml_worker','oku_read_cpu_worker','oku_read_vulkan_worker','oku_read_setup_gpu' -ErrorAction SilentlyContinue).Count){throw 'Installer left a runtime or setup helper running.'}
+  if(@(Get-Process -Name 'oku_read','oku_read_worker','oku_read_directml_worker','oku_read_cpu_worker','oku_read_vulkan_worker','oku_read_amd_worker','oku_read_setup_gpu' -ErrorAction SilentlyContinue).Count){throw 'Installer left a runtime or setup helper running.'}
   $startupKey=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
   try {if($startupKey -and $null -ne $startupKey.GetValue('OkuRead',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)){throw 'Installer enabled startup.'}}
   finally {if($startupKey){$startupKey.Dispose()}}

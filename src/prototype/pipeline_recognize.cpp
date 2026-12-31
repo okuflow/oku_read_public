@@ -7,6 +7,7 @@
 #include "recognition_schedule.hpp"
 #include "recognition_results.hpp"
 #include "retry_parity.hpp"
+#include "../gpu/character_kind.hpp"
 #include <atomic>
 
 namespace okuread::prototype {
@@ -53,6 +54,18 @@ private:
     std::vector<size_t> retry_order;
     std::span<const size_t> direct_tail;
     retry_parity::Tracker parity{ctx.opts.retry_parity};
+    const gpu_ocr::WordSpaces word_spaces{p.dictionary,gpu_ocr::character_kind};
+    std::vector<gpu::Token> settled;
+
+    // Drop the added spaces that neither the page nor the text supports. The
+    // result is valid until the next call. unsure: a dropped space scored well.
+    std::span<const gpu::Token> settle_spaces(std::span<const gpu::Token> tokens,bool* unsure=nullptr) {
+        if(std::ranges::none_of(tokens,[](const gpu::Token& t) { return t.id<0; }))return tokens;
+        settled.assign(tokens.begin(),tokens.end());
+        const bool doubt=word_spaces.filter(settled);
+        if(unsure)*unsure=doubt;
+        return settled;
+    }
 
     // An unrouted pass has no index array. Do not index it before checking the route.
     bool small_at(std::span<const size_t> indices,size_t position) const {
@@ -370,29 +383,32 @@ private:
             }
             for(int sample=0;sample<samples;++sample) {
                 const int slot=call.packed?call.slot_of[static_cast<size_t>(sample)]:sample;
-                const auto n=packet.counts[slot];if(n<0 || n>steps)throw std::runtime_error("OCR produced an invalid probability tensor.");
+                const auto count=packet.counts[slot];if(count<0 || count>steps)throw std::runtime_error("OCR produced an invalid probability tensor.");
                 const auto index=ordered?indices[first+static_cast<size_t>(sample)]:first+static_cast<size_t>(sample);
-                const auto* sample_tokens=call_tokens(call,sample,packet.tokens.data(),steps);
+                const std::span read(call_tokens(call,sample,packet.tokens.data(),steps),static_cast<size_t>(count));
+                bool unsure_space=false;
+                const auto sample_tokens=settle_spaces(read,&unsure_space);
+                const int n=static_cast<int>(sample_tokens.size());
                 // CTC indices cover the valid crop prefix, not the padded bucket
                 // canvas. Match the pinned caller's denominator before projection.
                 const auto valid_steps=recognition_steps(steps,width,model_crops[index].validWidth);
                 const bool speculative=index>=crops.size();
                 const auto& window=speculative?early[index-crops.size()].source:crops[index];
                 auto* cut=cut_for(index);
-                auto words=decode_recognition_words(window,std::span(sample_tokens,static_cast<size_t>(n)),valid_steps,p.dictionary,
+                auto words=decode_recognition_words(window,sample_tokens,valid_steps,p.dictionary,
                                                     speculative?0:parent[index],cut);
-                if(retry_pass && parity.enabled())parity.compare(diagnostic_output(),index,fallback,crops[index],decoded[index],words,std::span(sample_tokens,static_cast<size_t>(n)));
+                if(retry_pass && parity.enabled())parity.compare(diagnostic_output(),index,fallback,crops[index],decoded[index],words,read);
                 if(small){
                     float minimum=1,mean=0;for(int j=0;j<n;++j){minimum=std::min(minimum,sample_tokens[j].confidence);mean+=sample_tokens[j].confidence;}if(n)mean/=n;
                     const bool low_word=(cut && cut->weak) ||
                         std::any_of(words.begin(),words.end(),[](const Word& w){return w.confidence<minimum_reading_confidence;});
                     // Numeric signals from fresh Small output, without truth or page identity.
                     const bool confidently_blank=n==0 && valid_steps>0 &&
-                        model_crops[index].validWidth>=blank_veto_min_width && sample_tokens[0].confidence>=blank_veto_threshold;
-                    if(ctx.opts.audit_blanks && n==0)audited_blanks.emplace_back(index,sample_tokens[0].confidence);
+                        model_crops[index].validWidth>=blank_veto_min_width && read.data()->confidence>=blank_veto_threshold;
+                    if(ctx.opts.audit_blanks && n==0)audited_blanks.emplace_back(index,read.data()->confidence);
                     // One letter in another direction decides nothing, however clear.
                     const bool doubt=index>=repeats && n<2?false:n==0 ? !(ctx.opts.blank_veto && confidently_blank) :
-                        low_word || minimum<.5F || mean<.95F || n*48.F/std::max(1,model_crops[index].validWidth)<.12F;
+                        low_word || unsure_space || minimum<.5F || mean<.95F || n*48.F/std::max(1,model_crops[index].validWidth)<.12F;
                     if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"recognizer_doubt\",\"rerun\":%s,\"minimum\":%.6f,\"mean\":%.6f,\"tokens\":%d,\"valid_width\":%d,\"height\":%.4f}\n",doubt?"true":"false",minimum,mean,n,model_crops[index].validWidth,double(height(crops[index])));
                     if(doubt){
                         if(speculative)continue;
@@ -415,7 +431,7 @@ private:
                         check(cudaMemcpyAsync(retry_tokens.data(),p.tokens.get(),rs*sizeof(gpu::Token),cudaMemcpyDeviceToHost,p.stream.get()),"doubt_tokens");p.stream.wait();
                         if(ctx.timing)measure_inference(ctx.timing->medium_retry);
                         if(retry_count<0 || retry_count>rs)throw std::runtime_error("Invalid doubt retry tensor.");
-                        words=decode_recognition_words(crops[index],std::span(retry_tokens.data(),size_t(retry_count)),recognition_steps(rs,serial.readout_width,model_crops[index].validWidth),p.dictionary,parent[index],cut_for(index));
+                        words=decode_recognition_words(crops[index],settle_spaces(std::span(retry_tokens).first(size_t(retry_count))),recognition_steps(rs,serial.readout_width,model_crops[index].validWidth),p.dictionary,parent[index],cut_for(index));
                         parity.record_reference(index,std::span(retry_tokens).first(size_t(retry_count)));
                         if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"doubt_retry\",\"ms\":%.6f}\n",elapsed_ms(retry_started));
                     }
@@ -543,7 +559,7 @@ private:
             const auto decode_retry=[&](size_t index,std::span<const gpu::Token> span,int steps){
                 const int valid=recognition_steps(steps,readout,model_crops[index].validWidth);
                 // A parity-only batch must not replace the serial reading.
-                return decode_recognition_words(crops[index],span,valid,p.dictionary,parent[index],
+                return decode_recognition_words(crops[index],settle_spaces(span),valid,p.dictionary,parent[index],
                                                 mode.retry_batched?cut_for(index):nullptr);
             };
             const auto accept_retry=[&](size_t index,std::vector<Word> words) {

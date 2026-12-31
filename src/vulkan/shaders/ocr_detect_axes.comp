@@ -24,6 +24,10 @@ layout(set = 0, binding = 0, std430) buffer Components {
     Component comps[];
 };
 
+layout(set = 0, binding = 1, std430) readonly buffer Labels {
+    int labels[];
+};
+
 layout(push_constant) uniform Params {
     int n;
 } p;
@@ -49,7 +53,9 @@ float as_float(uvec2 value) {
 
 void main() {
     int i = int(gl_GlobalInvocationID.x);
-    if (i >= p.n || comps[i].n < 9) {
+    // Only roots have a component. Other slots may belong to an older tile.
+    if (i >= p.n || labels[i] != i) return;
+    if (comps[i].n < 9) {
         return;
     }
     uint count = uint(comps[i].n);

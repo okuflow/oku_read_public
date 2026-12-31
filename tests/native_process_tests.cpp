@@ -5,6 +5,31 @@
 namespace {
 using namespace okuread::native_app;
 using Clock=std::chrono::steady_clock;
+static_assert(Process::image_rejected(ERROR_ACCESS_DENIED) &&
+              Process::image_rejected(ERROR_ACCESS_DISABLED_BY_POLICY) &&
+              Process::image_rejected(ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY) &&
+              Process::image_rejected(ERROR_VIRUS_INFECTED) &&
+              Process::image_rejected(ERROR_VIRUS_DELETED) &&
+              Process::image_rejected(ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION) &&
+              Process::image_rejected(ERROR_INVALID_IMAGE_HASH) &&
+              Process::image_rejected(ERROR_ELEVATION_REQUIRED) &&
+              Process::image_rejected(ERROR_BAD_EXE_FORMAT) &&
+              Process::image_rejected(ERROR_EXE_MACHINE_TYPE_MISMATCH));
+#ifdef ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS
+static_assert(Process::image_rejected(ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS) &&
+              Process::image_rejected(ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA) &&
+              Process::image_rejected(ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT) &&
+              Process::image_rejected(ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE));
+#endif
+#ifdef ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE
+static_assert(Process::image_rejected(ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE) &&
+              Process::image_rejected(ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE) &&
+              Process::image_rejected(ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE));
+#endif
+static_assert(!Process::image_rejected(ERROR_FILE_NOT_FOUND) &&
+              !Process::image_rejected(ERROR_PATH_NOT_FOUND) &&
+              !Process::image_rejected(ERROR_NOT_ENOUGH_MEMORY) &&
+              !Process::image_rejected(ERROR_OUTOFMEMORY));
 constexpr std::size_t payload_size=2*1024*1024+137;
 std::byte pattern(std::size_t i){return static_cast<std::byte>((i*73+19)%251);}
 int burst(){

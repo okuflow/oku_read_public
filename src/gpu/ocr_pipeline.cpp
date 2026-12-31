@@ -1,10 +1,21 @@
 #include "ocr_pipeline.hpp"
-#if defined(OKUREAD_USE_CPU)
+#ifdef OKUREAD_USE_AMD
+#include "../amd/batching.hpp"
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+#include "../amd/initial_case.hpp"
+#include "../amd/layout_reading.hpp"
+#include "../prototype/reading_confidence.hpp"
+#endif
+#endif
+#if defined(OKUREAD_USE_CPU) || defined(OKUREAD_USE_AMD)
 #include "../cpu/model_pins.hpp"
-#elif defined(OKUREAD_USE_ORT)
+#elif defined(OKUREAD_BATCHED_INFERENCE)
 #include "../directml/model_pins.hpp"
+#include <future>
+#include <thread>
 #endif
 #include "candidate_merge.hpp"
+#include "character_kind.hpp"
 #include "large_type.hpp"
 #include "recognition_schedule.hpp"
 #include "recognition_trials.hpp"
@@ -15,6 +26,7 @@
 #include <okuread/prototype/orientation.hpp>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cctype>
@@ -29,16 +41,39 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace okuread::gpu_ocr {
 using namespace backend;
 namespace {
 
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+bool alphanumeric_initial(const std::string& s) {
+    if (s.empty() || s.size()>3) return false;
+    wchar_t ch{};
+    WORD type{};
+    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),&ch,1)==1 &&
+           GetStringTypeW(CT_CTYPE1,&ch,1,&type) && (type & (C1_ALPHA|C1_DIGIT))!=0;
+}
+
+// An ordinal match is only a check on two alternative model readings.
+// Never rewrite a token or depend on the user's locale.
+bool same_letter(const std::string& a, const std::string& b) {
+    if (a.size()<2 || b.size()<2 || a.size()>4 || b.size()>4) return false;
+    wchar_t x[2]{}, y[2]{};
+    const int n = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,a.data(),static_cast<int>(a.size()),x,2);
+    const int m = MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,b.data(),static_cast<int>(b.size()),y,2);
+    return n>0 && n==m && CompareStringOrdinal(x,n,y,m,TRUE)==CSTR_EQUAL;
+}
+#endif
+
 double elapsed_ms(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
-#ifndef OKUREAD_USE_ORT
+#ifndef OKUREAD_BATCHED_INFERENCE
 bool is_valid_sha256_hex(std::string_view s) noexcept {
     if (s.size() != 64) return false;
     for (unsigned char c : s) {
@@ -348,7 +383,7 @@ constexpr std::size_t kMaxRecognizerBatch = 16;
 constexpr double kSubmissionTargetMs = 150.0;
 // CTC output is [width/8, 18710] floats per crop: 9.6 MB at width 1024.
 constexpr std::uint64_t kMaxProbabilityBytes = 64ULL * 1024 * 1024;
-#ifndef OKUREAD_USE_ORT
+#ifndef OKUREAD_BATCHED_INFERENCE
 constexpr std::size_t kSlotAlignment = 256;
 
 constexpr std::size_t align_slot(std::size_t bytes) noexcept {
@@ -364,7 +399,10 @@ std::uint64_t handle_bits(const Buffer& buffer) noexcept {
 // Input width of a row whose labels end at this column. DirectML compiles a
 // graph for every shape, which costs more than blank columns.
 int row_width([[maybe_unused]] int columns) noexcept {
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_AMD
+    static_assert(amd::padding::full == prototype::gpu::pack_width);
+    return static_cast<int>(amd::padding::input_width(static_cast<unsigned>(columns)));
+#elif defined(OKUREAD_USE_D3D12)
     return prototype::gpu::pack_width;
 #else
     return columns <= 256 ? 256 : columns <= 512 ? 512 : prototype::gpu::pack_width;
@@ -383,7 +421,7 @@ struct TileGrid {
 // or use more and smaller ones, so give them all one size there. A new page
 // then never waits for another graph.
 Size detector_tensor([[maybe_unused]] Size page) {
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_D3D12
     const auto side = [](int length) {
         const auto tiles = tile_axis(length);
         return tiles.size() < 2 ? tiles.front().padded : std::min(960, tiles.front().padded + 32);
@@ -398,7 +436,7 @@ Size detector_tensor([[maybe_unused]] Size page) {
 // for its own scale, with more tiles if they must be smaller.
 TileGrid double_scale(Size page) {
     const Size enlarged{page.width * 2, page.height * 2};
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_D3D12
     if (tile_axis(page.width).size() > 1 && tile_axis(page.height).size() > 1) {
         const auto tensor = detector_tensor(page);
         const auto tiles = [](int length, int side) {
@@ -410,10 +448,28 @@ TileGrid double_scale(Size page) {
     return {tile_axis(enlarged.width), tile_axis(enlarged.height), {}};
 }
 
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_D3D12
 // Rows of a recognizer call. Fewer rows run in the graph for four too: blank
 // rows cost less than compiling and keeping another graph.
 constexpr int kRecognizerRows = 4;
+constexpr int kMaxCallsPerReadback = 4;
+static_assert(kRecognizerRows * kMaxCallsPerReadback <= kMaxRecognizerBatch);
+
+#if !defined(OKUREAD_BENCH_WINML_CGC) && !defined(OKUREAD_USE_AMD)
+template <class Prepare>
+std::future<void> prepare_on_thread(Prepare prepare) {
+    return std::async(std::launch::async, [prepare] {
+        struct Apartment {
+            Apartment() {
+                if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+                    throw std::runtime_error("Cannot initialize the DirectML preparation thread.");
+            }
+            ~Apartment() { CoUninitialize(); }
+        } apartment;
+        prepare();
+    });
+}
+#endif
 #endif
 
 // Grow-only scratch for one page. Freed with the page, so no pixels or
@@ -421,14 +477,18 @@ constexpr int kRecognizerRows = 4;
 void ensure(const Context& ctx, Buffer& buffer, std::size_t bytes) {
     if (buffer.valid() && buffer.size() >= bytes) return;
     buffer = Buffer{};
+#ifdef OKUREAD_USE_AMD
+    buffer = ctx.create_storage_buffer(bytes, false, true);
+#else
     buffer = ctx.create_storage_buffer(bytes);
+#endif
 }
 
 void throw_if_cancelled(const std::function<bool()>& cancelled) {
     if (cancelled && cancelled()) throw OcrCancelled();
 }
 
-#ifndef OKUREAD_USE_ORT
+#ifndef OKUREAD_BATCHED_INFERENCE
 ContextOptions context_options(const OcrPipelineConfig& config, const NcnnRuntime* runtime) {
     ContextOptions options;
     options.preference = config.inference_backend == InferenceBackend::vulkan_cpu
@@ -483,7 +543,10 @@ bool OcrPipeline::Pacer::allows(double units) const noexcept {
     return ms_per_unit > 0.0 && units * ms_per_unit <= kSubmissionTargetMs;
 }
 
-void OcrPipeline::Pacer::observe(double units, double ms) noexcept {
+void OcrPipeline::Pacer::observe([[maybe_unused]] const InferenceEngine& model, double units, double ms) noexcept {
+#ifdef OKUREAD_BENCH_WINML_CGC
+    if (model.first_run()) return; // includes CGC driver compilation
+#endif
     const double current = ms / std::max(units, 1.0);
     // Fixed costs inflate small batches, so accept faster readings at once.
     ms_per_unit = ms_per_unit <= 0.0 || current < ms_per_unit ? current : 0.5 * (ms_per_unit + current);
@@ -497,39 +560,135 @@ OcrPipeline::OcrPipeline(const OcrPipelineConfig& config)
       small_recognizer_(std::make_unique<Engine>(ctx_, config.small_recognizer, cpu::kSmallRecognizerPin, false)),
       tiny_detector_(std::make_unique<Engine>(ctx_, config.tiny_detector, cpu::kTinyDetectorPin, true)),
       dictionary_(load_verified_dictionary(config.dictionary)) {}
-#elif defined(OKUREAD_USE_DIRECTML)
+#elif defined(OKUREAD_USE_D3D12)
+#ifdef OKUREAD_USE_AMD
+namespace {
+// Many pages never need the Medium models. Upload them with their first use.
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+constexpr auto medium_upload = amd::Upload::on_prepare;
+#else
+constexpr auto medium_upload = amd::Upload::immediate;
+#endif
+} // namespace
+
+OcrPipeline::ModelReads::ModelReads(const OcrPipelineConfig& config)
+    : ModelReads(config, std::launch::async | std::launch::deferred) {}
+
+OcrPipeline::ModelReads::ModelReads(const OcrPipelineConfig& config, std::launch recognizer_policy) {
+    const auto load = [](const std::filesystem::path& file, std::string_view digest, bool detect) {
+        return amd::VerifiedWeights(amd::recipe_by_source(digest, detect), file);
+    };
+    // On a fresh worker the device has already been checked. Overlap the
+    // largest file with detector setup, then read smaller files on demand.
+    recognizer = std::async(recognizer_policy, load, config.recognizer, cpu::kRecognizerPin, false);
+    detector = std::async(std::launch::deferred, load, config.detector, cpu::kDetectorPin, true);
+    small = std::async(std::launch::deferred, load, config.small_recognizer, cpu::kSmallRecognizerPin, false);
+    tiny = std::async(std::launch::deferred, load, config.tiny_detector, cpu::kTinyDetectorPin, true);
+}
+
+std::future<OcrPipeline::ModelReads> OcrPipeline::ModelReads::during_probe(const OcrPipelineConfig& config) {
+    // After eviction, probe and verify in parallel. Deferred futures run
+    // on the waiting thread, limiting file work to one extra thread even
+    // if the driver is also doing asynchronous device discovery.
+    return std::async([config] {
+        ModelReads reads(config, std::launch::deferred);
+        reads.detector.wait();
+        reads.recognizer.wait();
+        reads.small.wait();
+        reads.tiny.wait();
+        return reads;
+    });
+}
+
+OcrPipeline::OcrPipeline(const OcrPipelineConfig& config, amd::Selection checked)
+    : OcrPipeline(config, std::move(checked), ModelReads(config)) {}
+
+OcrPipeline::OcrPipeline(const OcrPipelineConfig& config, amd::Selection checked, ModelReads reads)
+    : budget_mib_(config.budget_mib), max_buffer_range_(1ULL << 30),
+      selection_(std::move(checked)), ctx_(selection_.make_context()),
+      kernels_(ctx_), hip_(selection_, ctx_),
+      detector_(hip_, reads.detector.get(), medium_upload),
+      recognizer_(hip_, reads.recognizer.get(), medium_upload),
+      small_recognizer_(std::make_unique<InferenceEngine>(hip_, reads.small.get())),
+      tiny_detector_(std::make_unique<InferenceEngine>(hip_, reads.tiny.get())),
+      dictionary_(load_verified_dictionary(config.dictionary)) {}
+#else
 OcrPipeline::OcrPipeline(const OcrPipelineConfig& config)
-    : budget_mib_(config.budget_mib), max_buffer_range_(1ULL << 30), ctx_(Engine::supports_fp16), kernels_(ctx_),
+    : budget_mib_(config.budget_mib), max_buffer_range_(1ULL << 30), ctx_(InferenceEngine::supports_fp16), kernels_(ctx_),
       detector_(ctx_.device(), ctx_.queue(), config.detector, kDetectorPin, true),
       recognizer_(ctx_.device(), ctx_.queue(), config.recognizer, kRecognizerPin, false),
-      small_recognizer_(std::make_unique<Engine>(ctx_.device(), ctx_.queue(), config.small_recognizer,
-                                                 kSmallRecognizerPin, false)),
-      tiny_detector_(std::make_unique<Engine>(ctx_.device(), ctx_.queue(), config.tiny_detector, kTinyDetectorPin, true)),
+      small_recognizer_(std::make_unique<InferenceEngine>(ctx_.device(), ctx_.queue(), config.small_recognizer,
+                                                           kSmallRecognizerPin, false)),
+      tiny_detector_(std::make_unique<InferenceEngine>(ctx_.device(), ctx_.queue(), config.tiny_detector,
+                                                        kTinyDetectorPin, true)),
       dictionary_(load_verified_dictionary(config.dictionary)) {}
+#endif
 
 void OcrPipeline::prepare_screen(int width, int height) {
     // Compile what an ordinary page of this screen needs. Other detector
     // shapes and larger batches wait for a page that asks for them.
     const auto tiles = tile_screen({width, height}, 2);
-    Size tensor{tiles.front().scaled.width, tiles.front().scaled.height};
-    if (tiles.size() >= 4) {
-        const auto native = tile_screen({width, height}, 1).front().scaled;
-        tiny_detector_->prepare(1, native.height, native.width);
-        tensor = detector_tensor({width, height});
+    const bool use_tiny = tiles.size() >= 4;
+    const auto& scaled = tiles.front().scaled;
+    const Size tensor = use_tiny ? detector_tensor({width, height}) : Size{scaled.width, scaled.height};
+    const int rows = InferenceEngine::batch_size(kRecognizerRows, false, budget_mib_);
+    constexpr int width_px = prototype::gpu::pack_width;
+    const auto tiny = [&] {
+        if (use_tiny) {
+            const auto native = tile_screen({width, height}, 1).front().scaled;
+            tiny_detector_->prepare(1, native.height, native.width);
+        }
+    };
+    const auto detector = [&] { detector_.prepare(1, tensor.height, tensor.width); };
+    const auto recognizer = [&] { recognizer_.prepare(rows, 48, width_px); };
+    const auto small = [&] { small_recognizer_->prepare(rows, 48, width_px); };
+
+#if !defined(OKUREAD_BENCH_WINML_CGC) && !defined(OKUREAD_USE_AMD)
+    // Only overlap compilation on the first preload. Every task has a
+    // separate DML device, session and graph cache. Nothing calls Run.
+    if (!detector_.has_graphs() && !ctx_.device_info().unified_memory &&
+        std::thread::hardware_concurrency() >= 4 &&
+        InferenceEngine::batch_size(kRecognizerRows, false, ctx_.batch_budget(budget_mib_)) == kRecognizerRows) {
+        try {
+            auto rec = prepare_on_thread(recognizer);
+            auto compact = prepare_on_thread(small);
+            std::future<void> proposal;
+            if (use_tiny) proposal = prepare_on_thread(tiny);
+            detector();
+            if (proposal.valid()) proposal.get();
+            rec.get();
+            compact.get();
+            return;
+        } catch (const std::exception&) {
+            // Destruction of the futures joins every task. If thread creation
+            // or concurrent compilation failed, retry serially, reusing any
+            // completed graphs. A serial failure goes to the normal fallback.
+        }
     }
-    detector_.prepare(1, tensor.height, tensor.width);
-    const int rows = Engine::batch_size(kRecognizerRows, false, budget_mib_);
-    recognizer_.prepare(rows, 48, prototype::gpu::pack_width);
-    small_recognizer_->prepare(rows, 48, prototype::gpu::pack_width);
+#endif
+    tiny();
+    detector();
+    recognizer();
+    small();
 }
 
 bool OcrPipeline::trim_to_budget() noexcept {
     const auto limit = std::uint64_t{budget_mib_} << 20;
+#ifdef OKUREAD_USE_AMD
+    if (!hip_.reusable()) return false;
+    auto used = ctx_.resident_bytes();
+    if (hip_.has_workspace() && (!used || used > limit || ctx_.batch_budget(budget_mib_) < 1536)) {
+        hip_.discard_workspace();
+        used = ctx_.resident_bytes();
+    }
+    return used && used <= limit;
+#else
     do {
         const auto used = ctx_.resident_bytes();
         if (used && used <= limit) return true;
-    } while (Engine::evict_oldest(std::array{&detector_, &recognizer_, small_recognizer_.get(), tiny_detector_.get()}));
+    } while (InferenceEngine::evict_oldest(std::array{&detector_, &recognizer_, small_recognizer_.get(), tiny_detector_.get()}));
     return false;
+#endif
 }
 
 #else
@@ -607,10 +766,27 @@ struct OcrPipeline::Page {
     int scale{};
     bool normalize_labels{};
     const std::function<bool()>& cancelled;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    const PrivacyBuffer& privacy;
+#else
     PrivacyBuffer privacy;
+#endif
     std::vector<prototype::gpu::Region> masks;
     std::vector<prototype::Candidate> candidates;
     OcrPageResult result;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    std::optional<amd::layout::Marks> marks{};
+#endif
+#ifdef OKUREAD_USE_D3D12
+    RecognitionBuffers reusable{};
+#endif
+    [[nodiscard]] bool simple_layout() const noexcept {
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+        return result.layout == amd::layout::Route::accepted;
+#else
+        return false;
+#endif
+    }
 };
 
 namespace {
@@ -675,8 +851,18 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
                                           std::span<const Rect> privacy, int scale,
                                           bool normalize_labels,
                                           const std::function<bool()>& cancelled) const {
+#ifdef OKUREAD_USE_AMD
+    struct ReleaseScratch {
+        amd::Session& session;
+        bool reuse{};
+        amd::Session::TensorBuffers tensors{};
+        ~ReleaseScratch() { session.end_page(reuse, std::move(tensors)); }
+    } release{hip_};
+#endif
     throw_if_cancelled(cancelled);
-#ifndef OKUREAD_USE_ORT
+#ifdef OKUREAD_USE_AMD
+    hip_.begin_page();
+#elif !defined(OKUREAD_BATCHED_INFERENCE)
     // Pools may be reused within a page. Release their blocks on success,
     // cancellation and exceptions before the worker measures model residency.
     struct ReleaseScratch {
@@ -692,14 +878,49 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
         }
     } release{detector_, recognizer_, small_recognizer_, tiny_detector_};
 #endif
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    const auto masks = privacy.empty() ? PrivacyBuffer{} : kernels_.upload_privacy(privacy);
+    Page page{pixels, width, height, scale, normalize_labels, cancelled,
+              privacy.empty() ? no_masks_ : masks, {}, {}, {}};
+#else
     Page page{pixels, width, height, scale, normalize_labels, cancelled,
               kernels_.upload_privacy(privacy), {}, {}, {}};
+#endif
     page.masks.reserve(privacy.size());
     for (const auto& r : privacy) {
         page.masks.push_back({r.x, r.y, r.width, r.height});
     }
-    detect(page);
-    recognize(page);
+#ifdef OKUREAD_BENCH_WINML_CGC
+    // On a fresh compile only the recognizer shapes are known. Keep the
+    // entire cost in the first read, even for a page that yields no text.
+    const int rows = InferenceEngine::batch_size(kRecognizerRows, false, ctx_.batch_budget(budget_mib_));
+    auto medium = recognizer_.prepare_early(rows, 48, prototype::gpu::pack_width);
+    auto small_model = small_recognizer_->prepare_early(rows, 48, prototype::gpu::pack_width);
+#endif
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    page.result.layout = try_layout(page);
+    if (page.simple_layout()) {
+        recognize(page);
+        throw_if_cancelled(cancelled);
+        if (!page.simple_layout() || page.result.words.empty()) {
+            // Never combine partial readings with the ordinary detector's
+            // output. Keep all the work in the counters and elapsed time.
+            page.result.layout = amd::layout::Route::uncertain;
+            page.candidates.clear();
+            page.result.words.clear();
+            page.result.reading_text.clear();
+            page.reusable = {};
+        }
+    }
+#endif
+    if (!page.simple_layout()) {
+        detect(page);
+#ifdef OKUREAD_BENCH_WINML_CGC
+        if (small_model.valid()) small_model.get();
+        if (medium.valid()) medium.get();
+#endif
+        recognize(page);
+    }
     throw_if_cancelled(cancelled);
     // Color and ink height are advisory. Never confer replacement or
     // flat-paper authority. No sample may come from a protected pixel, so
@@ -718,7 +939,12 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
         frames.push_back(frame);
         selected.push_back(&word);
     }
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    const auto* retired = page.simple_layout() ? &page.reusable.scratch.packed : nullptr;
+    const auto inks = kernels_.measure_words(pixels, width, height, frames, retired, page.simple_layout());
+#else
     const auto inks = kernels_.measure_words(pixels, width, height, frames);
+#endif
     for (std::size_t i = 0; i < inks.size(); ++i) {
         if (!inks[i].valid()) continue;
         auto& dst = selected[i]->colors;
@@ -729,6 +955,16 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
         dst.valid = 1;
         fit_height(selected[i]->quad, ink_rows(inks[i], frames[i].rows), frames[i].rows);
     }
+#ifdef OKUREAD_USE_AMD
+    // Keep a cleared allocation only under the same headroom as a full
+    // recognition batch. Exceptions and cancellations take the discard path.
+    throw_if_cancelled(cancelled);
+    release.reuse = ctx_.batch_budget(budget_mib_) >= 1536;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    if (release.reuse && page.simple_layout())
+        release.tensors = {std::move(page.reusable.input),std::move(page.reusable.probs)};
+#endif
+#endif
     return std::move(page.result);
 }
 
@@ -744,6 +980,10 @@ struct OcrPipeline::Tile {
     std::vector<DetectQuad> quads;
     std::vector<Rect> regions;
     std::optional<std::array<std::size_t, 2>> split; // overflow: read these instead, in order
+    // The part of the tile that its tensor covers, when that is less than all.
+    std::optional<Rect> window;
+
+    [[nodiscard]] Rect tensor() const noexcept { return window.value_or(Rect{0, 0, out_w, out_h}); }
 };
 
 // Runs count tiles of one batch, then hands their maps to post while the
@@ -756,11 +996,11 @@ std::size_t OcrPipeline::read_tiles(Page& page, InferenceEngine& model, Pacer& p
     std::size_t count = 0;
     double units = 0.0;
     while (count < tiles.size() && count < kMaxDetectorBatch) {
-        const auto& tile = tiles[count];
-#ifdef OKUREAD_USE_ORT
-        if (tile.out_h != tiles[0].out_h || tile.out_w != tiles[0].out_w) break;
+        const auto tensor = tiles[count].tensor();
+#ifdef OKUREAD_BATCHED_INFERENCE
+        if (tensor.height != tiles[0].tensor().height || tensor.width != tiles[0].tensor().width) break;
 #endif
-        const double next = units + static_cast<double>(tile.out_w) * tile.out_h;
+        const double next = units + static_cast<double>(tensor.width) * tensor.height;
         if (count > 0 && !pace.allows(next)) break;
         units = next;
         ++count;
@@ -768,28 +1008,38 @@ std::size_t OcrPipeline::read_tiles(Page& page, InferenceEngine& model, Pacer& p
 
     throw_if_cancelled(page.cancelled);
     const auto t_pre = std::chrono::steady_clock::now();
-#ifdef OKUREAD_USE_ORT
+#ifdef OKUREAD_BATCHED_INFERENCE
     count = InferenceEngine::batch_size(static_cast<int>(count), true, ctx_.batch_budget(budget_mib_));
-    const int w = tiles[0].out_w, h = tiles[0].out_h;
+    const int w = tiles[0].tensor().width, h = tiles[0].tensor().height;
     const std::size_t map_bytes = sizeof(float) * static_cast<std::size_t>(w) * h;
     units = static_cast<double>(count) * w * h;
     // Compile outside the pacing sample. The page timer still includes
     // cold compilation, but it must not throttle later GPU submissions.
     model.prepare(static_cast<int>(count), h, w);
     throw_if_cancelled(page.cancelled);
-    ensure(ctx_, buffers.inputs[0], count * 3 * map_bytes);
-    ensure(ctx_, buffers.maps[0], count * map_bytes);
+    const auto capacity = std::max(count * map_bytes, buffers.scratch.reserve_pixels * sizeof(float));
+#ifdef OKUREAD_USE_DIRECTML
+    if (!buffers.inputs[0].valid() && count == 1 && buffers.scratch.reserve_pixels &&
+        !ctx_.device_info().unified_memory) {
+        kernels_.reserve_detector(buffers.inputs[0], buffers.maps[0], buffers.scratch, capacity);
+    }
+#endif
+    ensure(ctx_, buffers.inputs[0], 3 * capacity);
+    ensure(ctx_, buffers.maps[0], capacity);
 #endif
     std::vector<DetectInput> dispatches, inputs;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& tile = tiles[i];
-        DetectInput whole{{tile.roi.x, tile.roi.y, tile.roi.width, tile.roi.height},
-                          tile.scale, tile.divisor, tile.out_w, tile.out_h};
-#ifdef OKUREAD_USE_ORT
+        const auto tensor = tile.tensor();
+        DetectInput whole{{tile.roi.x + tensor.x, tile.roi.y + tensor.y,
+                           std::min(tile.roi.width - tensor.x, tensor.width),
+                           std::min(tile.roi.height - tensor.y, tensor.height)},
+                          tile.scale, tile.divisor, tensor.width, tensor.height};
+#ifdef OKUREAD_BATCHED_INFERENCE
         whole.out_tensor = &buffers.inputs[0];
         whole.tensor_offset = i * 3 * map_bytes;
 #else
-        ensure(ctx_, buffers.inputs[i], static_cast<std::size_t>(3) * tile.out_w * tile.out_h * sizeof(float));
+        ensure(ctx_, buffers.inputs[i], static_cast<std::size_t>(3) * tensor.width * tensor.height * sizeof(float));
         whole.out_tensor = &buffers.inputs[i];
 #endif
         inputs.push_back(whole);
@@ -805,8 +1055,8 @@ std::size_t OcrPipeline::read_tiles(Page& page, InferenceEngine& model, Pacer& p
             part.roi = {from.x * tile.scale, from.y * tile.scale, from.width * tile.scale, from.height * tile.scale};
             part.out_w = patch.sheet.width;
             part.out_h = patch.sheet.height;
-            part.tensor_w = tile.out_w;
-            part.tensor_h = tile.out_h;
+            part.tensor_w = tensor.width;
+            part.tensor_h = tensor.height;
             part.x = patch.sheet.x;
             part.y = patch.sheet.y;
             part.outside = DetectInput::Outside::edge;
@@ -820,15 +1070,29 @@ std::size_t OcrPipeline::read_tiles(Page& page, InferenceEngine& model, Pacer& p
     throw_if_cancelled(page.cancelled);
     const auto t_inf = std::chrono::steady_clock::now();
     std::vector<DetectPostJob> jobs(count);
-#ifdef OKUREAD_USE_ORT
+#ifdef OKUREAD_BATCHED_INFERENCE
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    amd::Margins cut{};
+    if (const auto& tile = tiles[0]; tile.window && tile.patches.empty()) {
+        const auto& part = *tile.window;
+        const auto after = [](int side, int end) { return static_cast<unsigned>(std::max(0, side - end)); };
+        cut = {static_cast<unsigned>(part.x), static_cast<unsigned>(part.y),
+               after(tile.roi.width, part.x + part.width), after(tile.roi.height, part.y + part.height),
+               0, 0};
+        if (cut.left | cut.right) cut.column = amd::layout::blank_inset;
+        if (cut.top | cut.bottom) cut.row = amd::layout::blank_inset;
+    }
+    model.run(buffers.inputs[0].handle(), buffers.maps[0].handle(), static_cast<int>(count), h, w, 0, cut);
+#else
     model.run(buffers.inputs[0].handle(), buffers.maps[0].handle(), static_cast<int>(count), h, w);
+#endif
     for (std::size_t i = 0; i < count; ++i)
         jobs[i] = {&buffers.maps[0], w, h, w, h, i * map_bytes};
 #else
     const GpuOutputSink sink = [&](std::size_t i, int h, int w) -> GpuTensor {
         const std::size_t bytes = align_slot(static_cast<std::size_t>(h) * static_cast<std::size_t>(w) * sizeof(float));
         ensure(ctx_, buffers.maps[i], bytes);
-        jobs[i] = {&buffers.maps[i], w, h, tiles[i].out_w, tiles[i].out_h};
+        jobs[i] = {&buffers.maps[i], w, h, inputs[i].out_w, inputs[i].out_h};
         return {handle_bits(buffers.maps[i]), 0, bytes};
     };
     if (runtime_) {
@@ -850,6 +1114,12 @@ std::size_t OcrPipeline::read_tiles(Page& page, InferenceEngine& model, Pacer& p
 #endif
     timing.det_infer_ms += elapsed_ms(t_inf);
     ++page.result.detector_batches;
+    if (&model == tiny_detector_.get()) {
+        page.result.tiny_tiles += static_cast<int>(count);
+#ifdef OKUREAD_USE_AMD
+        page.result.detector_calls += static_cast<int>(count);
+#endif
+    }
 
     throw_if_cancelled(page.cancelled);
     const auto t_post = std::chrono::steady_clock::now();
@@ -857,21 +1127,151 @@ std::size_t OcrPipeline::read_tiles(Page& page, InferenceEngine& model, Pacer& p
     batch.readback_complete();
     // Pace from submission through the actual readback fence, excluding
     // graph compilation. Individual stage timings are CPU intervals.
-    pace.observe(units, elapsed_ms(t_inf));
+    pace.observe(model, units, elapsed_ms(t_inf));
     timing.det_post_ms += elapsed_ms(t_post);
     return count;
 }
 
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+amd::layout::Route OcrPipeline::try_layout(Page& page) const {
+    using amd::layout::Route;
+    // Take the cleared buffers up front, so even an early decline
+    // releases both before the standard detector allocates its grid.
+    auto storage = hip_.take_cleared_tensors();
+    // The scan has no binding for a privacy mask. Even a single exclusion
+    // requires the existing masked normalization path. Honor native-scale
+    // requests and the same budget check as a full recognition group.
+    if (!page.masks.empty() || page.scale != 2 || !tiny_detector_ || !small_recognizer_ ||
+        ctx_.batch_budget(budget_mib_) < 1536) return Route::standard;
+    throw_if_cancelled(page.cancelled);
+    auto& timing = page.result.timing;
+    const auto start = std::chrono::steady_clock::now();
+    auto scan = scanner_.scan(page.pixels,page.width,page.height);
+    page.marks = std::move(scan.marks);
+    const auto& lines = scan.proposal.lines;
+    const int divisor = scan.proposal.divisor;
+    const prototype::gpu::DetectorRegion grid{{},1,divisor};
+    const auto columns = tile_axis(grid.extent(page.width));
+    const auto rows = tile_axis(grid.extent(page.height));
+    timing.det_pre_ms += elapsed_ms(start);
+    throw_if_cancelled(page.cancelled);
+    if (lines.empty() || columns.size()*rows.size() > amd::layout::max_tiles) return Route::complex;
+
+    // Cover the whole monitor. An independent full-resolution scan sets
+    // the scale and supplies the line geometry, never the reduced map.
+    // Split each overlap halfway between the two tile edges so that each
+    // response has exactly one owner for centroid and support calculations.
+    const auto split = [](std::span<const AxisTile> axis, std::size_t index) {
+        if (!index) return 0;
+        const int end = axis[index-1].origin + axis[index-1].valid;
+        return index == axis.size() ? end : (end + axis[index].origin)/2;
+    };
+    DetectorBuffers buffers;
+    buffers.inputs[0] = std::move(storage.input);
+    buffers.maps[0] = std::move(storage.output);
+    for (std::size_t j=0; j<rows.size(); ++j) {
+        const auto& y = rows[j];
+        for (std::size_t i=0; i<columns.size(); ++i) {
+            const auto& x = columns[i];
+            Tile tile{{x.origin,y.origin,x.valid,y.valid},1,divisor,x.padded,y.padded};
+            bool covered = false;
+            (void)read_tiles(
+                page,*tiny_detector_,tiny_pace_,buffers,std::span(&tile,1),
+                [&](std::span<const DetectPostJob> maps) {
+                    if (maps.size() != 1 || maps[0].map_offset || !maps[0].prob_map)
+                        throw std::logic_error("Unexpected AMD detector map.");
+                    covered = scanner_.observe(scan,*maps[0].prob_map,maps[0].map_w,maps[0].map_h,
+                        {x.origin,y.origin,x.origin+x.valid,y.origin+y.valid},
+                        {split(columns,i),split(rows,j),split(columns,i+1),split(rows,j+1)});
+                });
+            if (!covered) return Route::disagreement;
+        }
+    }
+    throw_if_cancelled(page.cancelled);
+    const auto post = std::chrono::steady_clock::now();
+    const bool accepted = scanner_.finish(scan);
+    timing.det_post_ms += elapsed_ms(post);
+    if (!accepted) return Route::disagreement;
+    page.result.detector_tiles = static_cast<int>(scan.tiles);
+    for (std::size_t i=0; i<lines.size(); ++i) {
+        const auto& b = lines[i];
+        prototype::Candidate candidate{};
+        auto& q = candidate.quad;
+        const float xy[]{b.left,b.top,b.right,b.top,b.right,b.bottom,b.left,b.bottom};
+        std::ranges::copy(xy,q.xy);
+        q.score = std::bit_cast<float>(scan.evidence[i+1].peak);
+        q.validWidth = static_cast<int>(std::ceil(48.f*(b.right-b.left)/(b.bottom-b.top)));
+        page.candidates.push_back(candidate);
+    }
+    page.reusable.input = std::move(buffers.inputs[0]);
+    page.reusable.probs = std::move(buffers.maps[0]);
+    page.reusable.scratch.packed = std::move(scan.records);
+    return Route::accepted;
+}
+
+// HIP runs any tensor size. Read only the part of each tile with content,
+// with a margin, and drop a tile without any. A tile itself keeps its place
+// and size for merging, seams and the judgement of a trial.
+int OcrPipeline::trim_tiles(Page& page, std::deque<Tile>& tiles,
+                            const std::vector<amd::layout::Bounds>* content) const {
+    const auto start = std::chrono::steady_clock::now();
+    using amd::layout::Bounds;
+    // The part of a tile with content, in source pixels. The bilinear filter
+    // reaches one pixel further.
+    const auto find = [&](const Tile& t) {
+        const auto low = [&](int v) { return std::max(0,v*t.divisor/t.scale-1); };
+        const auto high = [&](int v, int most) { return std::min(most,(v*t.divisor+t.scale-1)/t.scale+1); };
+        const Bounds b{low(t.roi.x),low(t.roi.y),high(t.roi.x+t.roi.width,page.width),
+                       high(t.roi.y+t.roi.height,page.height)};
+        if (!content) return b;
+        Bounds c{b.right,b.bottom,b.left,b.top};
+        for (const auto& r : *content) {
+            if (r.left >= b.right || r.top >= b.bottom || r.right <= b.left || r.bottom <= b.top) continue;
+            c = {std::min(c.left,std::max(r.left,b.left)),std::min(c.top,std::max(r.top,b.top)),
+                 std::max(c.right,std::min(r.right,b.right)),std::max(c.bottom,std::min(r.bottom,b.bottom))};
+        }
+        return c;
+    };
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < tiles.size(); ++i) {
+        auto& t = tiles[i];
+        const auto c = find(t);
+        if (c.right <= c.left) {
+            // Keep at least one evaluation.
+            if (kept || i+1 < tiles.size()) continue;
+            t.window = Rect{0,0,std::min(64,t.out_w),std::min(64,t.out_h)};
+        } else {
+            const auto full_x = amd::layout::whole(t.roi.width,t.out_w), full_y = amd::layout::whole(t.roi.height,t.out_h);
+            auto x = amd::layout::trim(t.roi.x,t.roi.width,t.out_w,c.left,c.right,t.scale,t.divisor);
+            auto y = amd::layout::trim(t.roi.y,t.roi.height,t.out_h,c.top,c.bottom,t.scale,t.divisor);
+            if (!amd::layout::worthwhile(x,y,full_x,full_y)) { x = full_x; y = full_y; }
+            t.window = Rect{x.start,y.start,x.padded,y.padded};
+        }
+        if (kept != i) tiles[kept] = std::move(tiles[i]);
+        ++kept;
+    }
+    const auto blank = static_cast<int>(tiles.size()-kept);
+    tiles.erase(tiles.begin()+static_cast<std::ptrdiff_t>(kept),tiles.end());
+    page.result.timing.det_pre_ms += elapsed_ms(start);
+    return blank;
+}
+#endif
+
 // Where the Tiny detector sees text, in source pixels. Empty when it cannot
 // tell: the caller then reads the page at double scale.
-std::vector<prototype::gpu::Region> OcrPipeline::propose(Page& page, DetectorBuffers& buffers) const {
+std::vector<prototype::gpu::Region> OcrPipeline::propose(Page& page, DetectorBuffers& buffers, int divisor) const {
     constexpr float threshold = 0.1f;
     constexpr int capacity = 8192;
-    std::vector<Tile> tiles;
-    for (const auto& tile : tile_screen({page.width, page.height}, 1)) {
-        tiles.push_back({{tile.valid.x, tile.valid.y, tile.valid.width, tile.valid.height},
-                         1, 1, tile.scaled.width, tile.scaled.height});
+    std::deque<Tile> grid;
+    const prototype::gpu::DetectorRegion view{{}, 1, divisor};
+    for (const auto& tile : tile_screen({view.extent(page.width), view.extent(page.height)}, 1)) {
+        grid.push_back({{tile.valid.x, tile.valid.y, tile.valid.width, tile.valid.height},
+                        1, divisor, tile.scaled.width, tile.scaled.height});
     }
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    (void)trim_tiles(page, grid, page.marks && divisor == 1 ? &page.marks->edges : nullptr);
+#endif
+    std::vector<Tile> tiles(std::make_move_iterator(grid.begin()), std::make_move_iterator(grid.end()));
     std::vector<prototype::gpu::Region> found;
     for (std::size_t first = 0; first < tiles.size();) {
         bool usable = true;
@@ -880,19 +1280,26 @@ std::vector<prototype::gpu::Region> OcrPipeline::propose(Page& page, DetectorBuf
                 std::vector<DetectPostJob> jobs(maps.begin(), maps.end());
                 for (std::size_t i = 0; i < jobs.size(); ++i) {
                     const auto& tile = tiles[first + i];
-                    usable = usable && jobs[i].map_w == tile.out_w && jobs[i].map_h == tile.out_h;
-                    jobs[i].source_w = tile.roi.width;
-                    jobs[i].source_h = tile.roi.height;
+                    const auto tensor = tile.tensor();
+                    usable = usable && jobs[i].map_w == tensor.width && jobs[i].map_h == tensor.height;
+                    jobs[i].source_w = std::min(tile.roi.width - tensor.x, tensor.width);
+                    jobs[i].source_h = std::min(tile.roi.height - tensor.y, tensor.height);
                 }
                 if (!usable) return;
                 const auto parts = kernels_.propose_batch(jobs, threshold, capacity, &buffers.scratch);
                 for (std::size_t i = 0; i < parts.size(); ++i) {
                     usable = usable && !parts[i].overflow && !parts[i].invalid_probability;
                     const auto& roi = tiles[first + i].roi;
-                    for (const auto& r : parts[i].boxes) found.push_back({roi.x + r.x, roi.y + r.y, r.width, r.height});
+                    const auto tensor = tiles[first + i].tensor();
+                    for (const auto& r : parts[i].boxes)
+                        found.push_back({roi.x + tensor.x + r.x, roi.y + tensor.y + r.y, r.width, r.height});
                 }
             });
         if (!usable || found.size() > capacity) return {};
+    }
+    if (divisor > 1) for (auto& r : found) {
+        const int x = r.x * divisor, y = r.y * divisor;
+        r = {x, y, std::min(page.width, x + r.width * divisor) - x, std::min(page.height, y + r.height * divisor) - y};
     }
     // The GPU emits regions in no fixed order.
     std::ranges::sort(found, {}, [](const auto& r) { return std::array{r.y, r.x, r.height, r.width}; });
@@ -925,6 +1332,14 @@ bool OcrPipeline::read_layout(Page& page, DetectorBuffers& buffers, std::deque<T
             }
             if (found[i].status.eligible <= prototype::gpu::detection_capacity) {
                 tile.quads = std::move(found[i].quads);
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+                const auto tensor = tile.tensor();
+                for (auto& q : tile.quads)
+                    for (int k = 0; k < 8; k += 2) {
+                        q.xy[k] += static_cast<float>(tensor.x);
+                        q.xy[k + 1] += static_cast<float>(tensor.y);
+                    }
+#endif
                 if (!trial || !tile.patches.empty()) continue;
                 const float shrink = static_cast<float>(tile.divisor) / static_cast<float>(tile.scale);
                 for (const auto& q : tile.quads) {
@@ -966,7 +1381,7 @@ bool OcrPipeline::read_layout(Page& page, DetectorBuffers& buffers, std::deque<T
                 right.y += extent - half;
             }
             for (const auto& part : {left, right}) {
-#ifdef OKUREAD_USE_DIRECTML
+#if defined(OKUREAD_USE_D3D12) && !defined(OKUREAD_USE_AMD)
                 const int pw = tile.out_w, ph = tile.out_h; // the graph is ready
 #else
                 const int pw = std::max(32, ((part.width + 31) / 32) * 32);
@@ -984,6 +1399,10 @@ void OcrPipeline::detect(Page& page) const {
     namespace large_type = prototype::large_type;
     const Size size{page.width, page.height};
     DetectorBuffers buffers;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    // Without Tiny, only an empty margin is sure to have no text.
+    const std::vector<amd::layout::Bounds>* content = page.marks ? &page.marks->edges : nullptr;
+#endif
     TileGrid regular{tile_axis(size.width * page.scale), tile_axis(size.height * page.scale), {}};
     // Most pages read as well at their own scale, with a quarter of the
     // pixels. Tiny shows where to expect text, so a page where that does not
@@ -993,12 +1412,54 @@ void OcrPipeline::detect(Page& page) const {
     std::optional<large_type::NativeGrid> native;
     if (tiny_detector_ && page.scale == 2 && regular.columns.size() * regular.rows.size() >= 4) {
         regular = double_scale(size);
+#ifdef OKUREAD_USE_D3D12
+        // The smaller image can have the larger tile if it uses fewer
+        // rows or columns. Reserve space for either native layout without
+        // changing the model's input or running another detection.
+#ifdef OKUREAD_BENCH_WINML_CGC
+        std::future<void> prepared;
+#endif
+        if (InferenceEngine::batch_size(kRecognizerRows, false, ctx_.batch_budget(budget_mib_)) == kRecognizerRows) {
+            for (const bool shrunk : {false, true}) {
+                const large_type::NativeGrid layout{.shrunk = shrunk};
+                const prototype::gpu::DetectorRegion grid{{}, layout.scale(), layout.divisor()};
+                const Size tensor = detector_tensor({grid.extent(size.width), grid.extent(size.height)});
+                const auto area = static_cast<std::uint32_t>(tensor.width * tensor.height);
+                buffers.scratch.reserve_pixels = std::max(buffers.scratch.reserve_pixels, area);
+#ifdef OKUREAD_BENCH_WINML_CGC
+                // Reload a known detector in parallel with the Tiny model.
+                // The trial below still determines which shape actually runs.
+                if (!prepared.valid()) prepared = detector_.prepare_early(1, tensor.height, tensor.width);
+#endif
+            }
+        }
+#endif
         components = propose(page, buffers);
+#ifdef OKUREAD_BENCH_WINML_CGC
+        if (prepared.valid()) prepared.get();
+#endif
         native = large_type::trial_grid(components, size);
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+        if (page.marks && !components.empty()) {
+            // Drawings can be left out too. The scan sees no strokes in very
+            // large letters, and Tiny sees those only on a small copy.
+            auto& text = page.marks->strokes;
+            const auto add = [&](const prototype::gpu::Region& r) { text.push_back({r.x, r.y, r.x + r.width, r.y + r.height}); };
+            for (const auto& r : components) add(r);
+            for (const auto& r : propose(page, buffers, 4)) if (r.height > 48) add(r);
+            content = &text;
+        }
+        if (!native && page.masks.empty() && page.result.layout != amd::layout::Route::standard &&
+            amd::layout::Reading::native_first(components)) native = large_type::NativeGrid{};
+#endif
     }
 
     std::deque<Tile> tiles; // stable references while splits are appended
     std::size_t roots = 0;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    // HIP runs any tensor size. Give long labels the most room.
+    constexpr Size sheet{960, 960};
+#endif
     for (;;) {
         tiles.clear();
         std::optional<large_type::NativeTrial> trial;
@@ -1009,27 +1470,46 @@ void OcrPipeline::detect(Page& page) const {
             const Size scaled{grid.extent(size.width), grid.extent(size.height)};
             auto [columns, rows] = large_type::native_tiles(large_type::detector_boxes(components, grid), scaled);
             layout = {std::move(columns), std::move(rows), detector_tensor(scaled)};
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+            trial.emplace(components, size, sheet);
+#else
             trial.emplace(components);
+#endif
         }
         for (const auto& y : layout.rows)
             for (const auto& x : layout.columns)
                 tiles.push_back({{x.origin, y.origin, x.valid, y.valid}, grid.scale, grid.divisor,
                                  std::max(layout.tensor.width, x.padded),
                                  std::max(layout.tensor.height, y.padded)});
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+        page.result.uniform_tiles_skipped += trim_tiles(page,tiles,content);
+#else
+        const Size sheet{tiles.front().out_w, tiles.front().out_h};
+#endif
         roots = tiles.size();
         page.result.detector_tiles = static_cast<int>(roots);
         if (read_layout(page, buffers, tiles, trial ? &*trial : nullptr)) {
             if (!trial) break;
             // Read the few labels without a detection once more, close up.
-            const int w = tiles.front().out_w, h = tiles.front().out_h;
             std::deque<Tile> sheets;
-            for (auto& patches : large_type::recheck_sheets(trial->missing(), size, w, h))
-                sheets.push_back({{0, 0, w, h}, 2, 1, w, h, 0, std::move(patches)});
+            for (auto& patches : large_type::recheck_sheets(trial->missing(), size, sheet.width, sheet.height))
+                sheets.push_back({{0, 0, sheet.width, sheet.height}, 2, 1, sheet.width, sheet.height, 0,
+                                  std::move(patches)});
             if (sheets.empty()) break;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+            for (auto& tile : sheets) {
+                Rect used{};
+                for (const auto& patch : tile.patches) {
+                    used.width = std::max(used.width, patch.sheet.x + patch.sheet.width);
+                    used.height = std::max(used.height, patch.sheet.y + patch.sheet.height);
+                }
+                tile.window = used;
+            }
+#endif
             (void)read_layout(page, buffers, sheets, nullptr);
-            for (auto& sheet : sheets) {
-                sheet.split.reset(); // the halves follow in this list
-                tiles.push_back(std::move(sheet));
+            for (auto& tile : sheets) {
+                tile.split.reset(); // the halves follow in this list
+                tiles.push_back(std::move(tile));
             }
             break;
         }
@@ -1095,7 +1575,136 @@ void OcrPipeline::detect(Page& page) const {
             prototype::collect(page.candidates, merge_index, cand, /*join_seam_pieces=*/true);
         }
     }
+#ifdef OKUREAD_USE_D3D12
+    // All detector readbacks are complete. The recognizer overwrites
+    // these allocations, and frees them before the next page. Keep the
+    // smaller one-row path from holding a large component array.
+    if (!page.candidates.empty() &&
+        InferenceEngine::batch_size(kRecognizerRows, false, ctx_.batch_budget(budget_mib_)) == kRecognizerRows) {
+        page.reusable.input = std::move(buffers.inputs[0]);
+#ifdef OKUREAD_USE_AMD
+        page.reusable.probs = std::move(buffers.maps[0]);
+#else
+        page.reusable.probs = std::move(buffers.scratch.components);
+#endif
+        if (!buffers.scratch.quads.empty())
+            page.reusable.scratch.packed = std::move(buffers.scratch.quads[0]);
+    }
+#endif
 }
+
+#ifdef OKUREAD_USE_D3D12
+OcrPipeline::RecognizedRows OcrPipeline::read_recognition_group(
+    Page& page, InferenceEngine& model, Pacer& pace, const QuadBuffer& quads,
+    RecognitionBuffers& buffers, std::size_t begin, std::size_t remaining, int width) const {
+#ifdef OKUREAD_USE_AMD
+    const int steps = static_cast<int>(amd::padding::readout_width(static_cast<unsigned>(width)) / 8);
+#else
+    const int steps = width / 8;
+#endif
+    const int classes = static_cast<int>(dictionary_.size());
+#ifndef OKUREAD_USE_AMD
+    const auto stride = static_cast<std::size_t>(steps) * classes;
+#endif
+
+    // A slow or unmeasured device gets one call. Otherwise keep the same
+    // four-row graph and reuse its tensors in queue order. A partial last
+    // call still costs a full batch when estimating the time to the fence.
+    int batch = InferenceEngine::batch_size(kRecognizerRows, false, ctx_.batch_budget(budget_mib_));
+    if (pace.known() && !pace.allows(static_cast<double>(batch) * width)) batch = 1;
+    int calls = 1;
+    while (batch == kRecognizerRows && calls < kMaxCallsPerReadback &&
+           static_cast<std::size_t>(calls * batch) < remaining &&
+           pace.allows(static_cast<double>((calls + 1) * batch) * width)) {
+        ++calls;
+    }
+    const auto count = std::min(static_cast<std::size_t>(calls * batch), remaining);
+    throw_if_cancelled(page.cancelled);
+#ifdef OKUREAD_USE_AMD
+    // HIP uses runtime shapes, so a partial group needs no dummy rows.
+    batch = std::min(batch, static_cast<int>(count));
+#endif
+    model.prepare(batch, 48, width);
+    throw_if_cancelled(page.cancelled);
+
+    auto& timing = page.result.timing;
+    const auto before_buffers = std::chrono::steady_clock::now();
+    ensure(ctx_, buffers.input, static_cast<std::size_t>(batch) * 3 * 48 * width * sizeof(float));
+#ifdef OKUREAD_USE_AMD
+    const auto score_count = count * static_cast<std::size_t>(steps);
+    ensure(ctx_, buffers.probs, score_count * sizeof(amd::ClassScore));
+    InferenceBatch pending;
+#else
+    ensure(ctx_, buffers.probs, static_cast<std::size_t>(batch) * stride * sizeof(float));
+    ArgmaxReadback group(buffers.scratch, static_cast<int>(count), steps, classes);
+    auto& pending = group.pending;
+#endif
+    timing.rec_pre_ms += elapsed_ms(before_buffers);
+    ArgmaxResult scores;
+    const auto start = std::chrono::steady_clock::now();
+    for (int first = 0; first < static_cast<int>(count); first += batch) {
+        const int active = std::min(batch, static_cast<int>(count) - first);
+        throw_if_cancelled(page.cancelled);
+        const auto t_pre = std::chrono::steady_clock::now();
+        kernels_.rectify_batch(page.pixels, page.width, page.height, page.privacy, quads,
+                               static_cast<int>(begin) + first, active, width,
+                               page.normalize_labels, buffers.input, &pending);
+        timing.rec_pre_ms += elapsed_ms(t_pre);
+
+        throw_if_cancelled(page.cancelled);
+        const auto t_inf = std::chrono::steady_clock::now();
+#ifdef OKUREAD_USE_AMD
+        model.run(buffers.input.handle(), buffers.probs.handle(), active, 48, width,
+                  static_cast<std::size_t>(first) * steps * sizeof(amd::ClassScore));
+#else
+        model.run(buffers.input.handle(), buffers.probs.handle(), batch, 48, width);
+#endif
+        if (&model == small_recognizer_.get()) page.result.small_rows += active;
+        timing.rec_infer_ms += elapsed_ms(t_inf);
+        page.result.recognizer_calls += active;
+        ++page.result.recognizer_batches;
+
+        throw_if_cancelled(page.cancelled);
+        const auto t_post = std::chrono::steady_clock::now();
+#ifdef OKUREAD_USE_AMD
+        if (first + active == static_cast<int>(count)) {
+            // HIP already reduced all classes on the GPU. Read only the
+            // winning class, its posterior and the space posterior.
+            std::vector<amd::ClassScore> rows(score_count);
+            const auto bytes = rows.size() * sizeof(amd::ClassScore);
+            const auto& target = buffers.scratch.packed;
+            if (page.simple_layout() && target.valid() && target.size() >= bytes) {
+                // The scan has finished. Reuse its mapped allocation for
+                // compact class records until this page is destroyed.
+                ctx_.copy_buffer(buffers.probs.handle(), target.handle(), bytes);
+                target.download(rows.data(), bytes);
+            } else buffers.probs.download(rows.data(), bytes);
+            pending.readback_complete();
+            scores.ids.reserve(score_count);
+            scores.scores.reserve(score_count);
+            scores.space_scores.reserve(score_count);
+            for (const auto& s : rows) {
+                if (s.id >= static_cast<unsigned>(classes) ||
+                    !(s.probability >= 0.f && s.probability <= 1.00001f && s.space >= 0.f && s.space <= 1.00001f))
+                    throw std::runtime_error("AMD OCR produced invalid class scores.");
+                scores.ids.push_back(static_cast<int>(s.id));
+                scores.scores.push_back(s.probability);
+                scores.space_scores.push_back(s.space);
+            }
+        }
+#else
+        scores = kernels_.append_argmax(group, buffers.probs, active, stride);
+#endif
+        timing.rec_post_ms += elapsed_ms(t_post);
+    }
+#ifdef OKUREAD_USE_AMD
+    pace.observe(model, static_cast<double>(count) * width, elapsed_ms(start));
+#else
+    pace.observe(model, static_cast<double>(calls * batch) * width, elapsed_ms(start));
+#endif
+    return {count, steps, classes, std::move(scores)};
+}
+#endif
 
 void OcrPipeline::recognize(Page& page) const {
     auto& timing = page.result.timing;
@@ -1114,6 +1723,10 @@ void OcrPipeline::recognize(Page& page) const {
         int steps{};               // recognizer steps that belong to this label
         float weakest_blank{1.0f};
         std::vector<prototype::gpu::Token> tokens;
+        bool unsure_space{};       // a dropped space scored well
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+        bool confirmed{};
+#endif
     };
     std::vector<Crop> crops;
     const auto add_crop = [&](const prototype::gpu::Quad& quad, bool repeat = false) {
@@ -1121,8 +1734,13 @@ void OcrPipeline::recognize(Page& page) const {
         return crops.size() - 1;
     };
 
+#ifdef OKUREAD_USE_D3D12
+    RecognitionBuffers recognition = std::move(page.reusable);
+#else
     Buffer input_buf, probs_buf;
     ArgmaxScratch argmax_scratch;
+#endif
+    const WordSpaces word_spaces{dictionary_, character_kind};
     // One input row: a single label or several with gaps between them.
     struct Row {
         std::size_t first{}, count{}; // records of its labels
@@ -1142,7 +1760,16 @@ void OcrPipeline::recognize(Page& page) const {
             }
         }
         if (rows.empty()) return;
+#ifdef OKUREAD_USE_AMD
+        // Start with the widest tensors, allowing narrower groups to reuse
+        // the same shared allocations without a new D3D12 import.
+        std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.width > b.width; });
+        const int batch = InferenceEngine::batch_size(kRecognizerRows, false, ctx_.batch_budget(budget_mib_));
+        if (!pace.known() || pace.allows(static_cast<double>(batch) * rows.front().width))
+            amd::group_widths(rows, static_cast<std::size_t>(batch), &model == &recognizer_ ? 128u : 384u);
+#else
         std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.width < b.width; });
+#endif
         std::vector<DetectQuad> device_quads;
         std::vector<std::size_t> sources;
         for (const auto& call : calls) {
@@ -1163,6 +1790,20 @@ void OcrPipeline::recognize(Page& page) const {
         timing.rec_pre_ms += elapsed_ms(t_quads);
 
         for (std::size_t begin = 0; begin < rows.size();) {
+#ifdef OKUREAD_USE_D3D12
+            const int row_w = rows[begin].width;
+            std::size_t remaining = rows.size() - begin;
+#ifdef OKUREAD_USE_AMD
+            // Only the neutral tail is compressed. Keep rows of the same
+            // input width together so a batch cannot shorten any label.
+            remaining = 1;
+            while (remaining < kRecognizerRows * kMaxCallsPerReadback && begin + remaining < rows.size() &&
+                   rows[begin+remaining].width == row_w) ++remaining;
+#endif
+            const auto [count, steps, classes, best] =
+                read_recognition_group(page, model, pace, quads, recognition, begin, remaining, row_w);
+            const auto t_post = std::chrono::steady_clock::now();
+#else
             const int row_w = rows[begin].width;
             const std::uint64_t probability_bytes =
                 static_cast<std::uint64_t>(row_w / 8) * dictionary_.size() * sizeof(float);
@@ -1175,19 +1816,13 @@ void OcrPipeline::recognize(Page& page) const {
                 ++count;
             }
             int batch_rows = static_cast<int>(count);
-#ifdef OKUREAD_USE_DIRECTML
-            // A GPU of unknown speed starts with a full call. A slow one reads
-            // row by row, so that it can still draw the desktop.
-            batch_rows = Engine::batch_size(kRecognizerRows, false, ctx_.batch_budget(budget_mib_));
-            if (pace.known() && !pace.allows(static_cast<double>(batch_rows) * row_w)) batch_rows = 1;
-            count = std::min(static_cast<std::size_t>(batch_rows), rows.size() - begin);
-#elif defined(OKUREAD_USE_CPU)
+#ifdef OKUREAD_USE_CPU
             batch_rows = Engine::batch_size(batch_rows, false, 0);
             count = static_cast<std::size_t>(batch_rows);
 #endif
 
             throw_if_cancelled(page.cancelled);
-#ifdef OKUREAD_USE_ORT
+#ifdef OKUREAD_BATCHED_INFERENCE
             model.prepare(batch_rows, 48, row_w);
             throw_if_cancelled(page.cancelled);
 #endif
@@ -1203,7 +1838,7 @@ void OcrPipeline::recognize(Page& page) const {
 
             throw_if_cancelled(page.cancelled);
             const auto t_inf = std::chrono::steady_clock::now();
-#ifdef OKUREAD_USE_ORT
+#ifdef OKUREAD_BATCHED_INFERENCE
             constexpr bool logits = false;
             const int steps = row_w / 8;
             const int classes = static_cast<int>(dictionary_.size());
@@ -1253,6 +1888,7 @@ void OcrPipeline::recognize(Page& page) const {
             const double inference_ms = elapsed_ms(t_inf);
             timing.rec_infer_ms += inference_ms;
             page.result.recognizer_calls += static_cast<int>(count);
+            if (&model == small_recognizer_.get()) page.result.small_rows += static_cast<int>(count);
             ++page.result.recognizer_batches;
 
             throw_if_cancelled(page.cancelled);
@@ -1260,7 +1896,8 @@ void OcrPipeline::recognize(Page& page) const {
             const ArgmaxResult best = kernels_.decode_argmax(probs_buf, static_cast<int>(count), steps, classes,
                                                              slot_bytes / sizeof(float), &argmax_scratch, logits);
             batch.readback_complete();
-            pace.observe(static_cast<double>(batch_rows) * row_w, elapsed_ms(t_inf));
+            pace.observe(model, static_cast<double>(batch_rows) * row_w, elapsed_ms(t_inf));
+#endif
             for (std::size_t i = 0; i < count; ++i) {
                 const auto& row = rows[begin + i];
                 for (std::size_t s = row.first; s < row.first + row.count; ++s) {
@@ -1271,6 +1908,19 @@ void OcrPipeline::recognize(Page& page) const {
                     crop.steps = std::min(steps - column, prototype::packed_crop_width(crop.view.validWidth) / 8 +
                                                           (crop.view.validWidth % 8 != 0));
                     const auto from = i * static_cast<std::size_t>(steps) + static_cast<std::size_t>(column);
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+                    if (page.simple_layout() && !crop.repeat && crop.view.validWidth < crop.quad.validWidth &&
+                        column + crop.steps < steps) {
+                        std::optional<int> next;
+                        if (s+1 < row.first+row.count) next = device_quads[s+1].column/8-column;
+                        const auto available = static_cast<std::size_t>(steps-column);
+                        if (amd::layout::Reading::repeated_tail(crop.view,crop.quad.validWidth,next,classes,
+                                std::span<const int>(best.ids).subspan(from,available),
+                                std::span<const float>(best.scores).subspan(from,available),
+                                std::span<const float>(best.space_scores).subspan(from,available)))
+                            ++crop.steps;
+                    }
+#endif
                     const auto length = static_cast<std::size_t>(crop.steps);
                     const auto compact = OcrKernels::compact_tokens(
                         crop.steps, classes,
@@ -1287,6 +1937,7 @@ void OcrPipeline::recognize(Page& page) const {
                     for (const auto& t : compact.tokens) {
                         crop.tokens.push_back({t.id, t.first, t.last, t.confidence});
                     }
+                    crop.unsure_space = word_spaces.filter(crop.tokens, std::span<const int>(best.ids).subspan(from, length));
                 }
             }
             timing.rec_post_ms += elapsed_ms(t_post);
@@ -1310,6 +1961,7 @@ void OcrPipeline::recognize(Page& page) const {
         if (crop.repeat && n < 2) return false; // one letter in another direction decides nothing
         if (n == 0) return crop.view.validWidth < prototype::blank_veto_min_width ||
                            crop.weakest_blank < prototype::blank_veto_threshold;
+        if (crop.unsure_space) return true;
         prototype::WindowCuts cuts;
         const auto words = decode(index, 0, &cuts);
         float minimum = 1.0f, mean = 0.0f;
@@ -1322,9 +1974,20 @@ void OcrPipeline::recognize(Page& page) const {
                std::any_of(words.begin(), words.end(), [](const prototype::Word& w) {
                    return w.confidence < minimum_reading_confidence; });
     };
-    // Reads crops[first..]. Text of up to 48 pixels goes to the Small model,
-    // and to Medium only when that reading is in doubt. A trial only counts
-    // when Medium confirms it, so it goes there at once.
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    const auto eligible_reading = [&](std::size_t i) {
+        const auto& crop = crops[i];
+        if (crop.repeat || !amd::layout::Reading::eligible(crop.view,crop.tokens,crop.steps)) return false;
+        prototype::WindowCuts cuts;
+        const auto words = decode(i,0,&cuts);
+        return !cuts.weak && !words.empty() && std::ranges::all_of(words, [](const prototype::Word& word) {
+            return verified_reading(word.confidence,word.needs_verification);
+        });
+    };
+#endif
+    // Reads crops[first..]. Normally only text up to 48 pixels goes to
+    // Small first. A verified horizontal layout also permits taller labels.
+    // A direction trial needs Medium confirmation, so it goes there at once.
     const auto read_crops = [&](std::size_t first, bool trial) {
         std::vector<prototype::gpu::Quad> run;
         for (std::size_t i = first; i < crops.size(); ++i) run.push_back(crops[i].quad);
@@ -1336,10 +1999,17 @@ void OcrPipeline::recognize(Page& page) const {
                 if (squares && prototype::square_label(crop.quad)) crop.view = prototype::sample_square_label(crop.quad, false);
                 else prototype::sample_short_label(crop.view);
             }
-            const bool easy = small_recognizer_ && !trial && prototype::small_recognition_crop(crop.quad);
+            const bool easy = small_recognizer_ && !trial &&
+                              (page.simple_layout() || prototype::small_recognition_crop(crop.quad));
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+            if (easy && page.simple_layout() && !squares && !crop.repeat &&
+                prototype::gpu::WholeWindow(crop.view) && !crop.view.ribbon.valid && !crop.view.ribbon.unsupported)
+                crop.view.validWidth = amd::layout::sampling_width(
+                    crop.view.validWidth, prototype::height(crop.view), run.size());
+#endif
             (easy ? small : medium).push_back(i);
         }
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_D3D12
         // Medium reads this few in one call, so a call to Small first saves
         // nothing.
         if (!squares && small.size() + medium.size() <= std::size_t{kRecognizerRows}) {
@@ -1365,7 +2035,26 @@ void OcrPipeline::recognize(Page& page) const {
             read_rows(*small_recognizer_, small_pace_, small,
                       plan(labels.columns ? labels.gap : prototype::PackPolicy::regular_gap,
                            labels.columns ? labels.columns : prototype::gpu::pack_width,
-                           dense || labels.columns ? std::dynamic_extent : 0));
+                           dense || labels.columns || page.simple_layout() ? std::dynamic_extent : 0));
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+            if (page.simple_layout()) {
+                // At one token per step CTC may have run out of room.
+                // Restore the original geometry for any second reading.
+                std::vector<std::size_t> restore;
+                for (const auto i : small) {
+                    auto& crop = crops[i];
+                    if (crop.view.validWidth >= crop.quad.validWidth) continue;
+                    if (static_cast<int>(crop.tokens.size()) < crop.steps && !doubtful(i)) continue;
+                    crop.view = crop.quad;
+                    restore.push_back(i);
+                }
+                if (!restore.empty()) {
+                    measure(restore);
+                    read_rows(*small_recognizer_, small_pace_, restore,
+                              plan(prototype::PackPolicy::regular_gap, prototype::gpu::pack_width, std::dynamic_extent));
+                }
+            }
+#endif
             for (const auto i : small) {
                 if (!doubtful(i)) continue;
                 medium.push_back(i);
@@ -1377,6 +2066,14 @@ void OcrPipeline::recognize(Page& page) const {
             }
         }
         if (medium.empty()) return;
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+        // Numerous doubtful crops usually mean the layout itself is
+        // wrong. Re-detect before paying for two full recognition passes.
+        if (!trial && page.simple_layout() && medium.size()-direct > amd::layout::Reading::retry_limit(small.size())) {
+            page.result.layout = amd::layout::Route::uncertain;
+            return;
+        }
+#endif
         // Narrow second readings share rows. The rest keep a row each: a
         // neighbour can cost a long line a letter.
         const auto shares = [&](std::size_t i) {
@@ -1388,9 +2085,24 @@ void OcrPipeline::recognize(Page& page) const {
         const auto alone = std::stable_partition(medium.begin(), retried, shares);
         std::stable_sort(medium.begin(), alone, [&](std::size_t a, std::size_t b) {
             return crops[a].view.validWidth < crops[b].view.validWidth; });
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+        // Keep eligible Small tokens only until Medium has finished
+        // reading that same window. Direct readings have no first vote.
+        std::vector<std::pair<std::size_t,std::vector<prototype::gpu::Token>>> first_readings;
+        if (!trial && page.simple_layout() && !squares) {
+            for (auto it=medium.begin(); it!=retried; ++it)
+                if (eligible_reading(*it)) first_readings.emplace_back(*it,std::move(crops[*it].tokens));
+        }
+#endif
         measure(medium);
         read_rows(recognizer_, recognizer_pace_, medium,
                   plan(48, prototype::gpu::pack_width, static_cast<std::size_t>(alone - medium.begin())));
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+        for (const auto& [i, tokens] : first_readings) {
+            auto& crop = crops[i];
+            crop.confirmed = amd::layout::Reading::same_labels(tokens,crop.tokens) && eligible_reading(i);
+        }
+#endif
         for (const auto& [i, glyph] : glyphs) {
             if (prototype::conflicting_glyph(glyph, decode(i, 0, nullptr))) crops[i].tokens.clear();
         }
@@ -1421,7 +2133,68 @@ void OcrPipeline::recognize(Page& page) const {
             ++i;
         }
     }
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    const bool checking_layout = page.simple_layout();
+#endif
     read_crops(0, false);
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    if (checking_layout && !page.simple_layout()) return;
+    if (page.simple_layout()) {
+        // Medium has already retried low-confidence Small readings. A
+        // second failure can indicate a bad crop, including a merged line.
+        amd::layout::InitialCase initials{dictionary_};
+        for (std::size_t i=0; i<windows; ++i) {
+            if (crops[i].tokens.empty() || (!crops[i].confirmed && doubtful(i))) {
+                page.result.layout = amd::layout::Route::uncertain;
+                return;
+            }
+            initials.observe(crops[i].tokens);
+        }
+        // A shared row can bias a label's first letter. Only accept a
+        // replacement from Medium with all other symbols confirmed.
+        const auto recheck = [&](bool leading) {
+            const auto original = crops.size();
+            std::vector<std::size_t> order, sources;
+            std::vector<int> widths;
+            for (std::size_t i=0; i<windows && order.size()<initials.limit; ++i) {
+                const auto quad = crops[i].quad;
+                const auto view = leading ? initials.leading(crops[i].tokens,quad,page.height)
+                                          : initials.sample(crops[i].tokens,quad,page.height);
+                if (!view) continue;
+                sources.push_back(i);
+                if (leading) {
+                    order.push_back(add_crop(quad));
+                    widths.push_back(quad.validWidth);
+                }
+                order.push_back(add_crop(quad));
+                crops.back().view = *view;
+                widths.push_back(view->validWidth);
+            }
+            if (order.empty()) return;
+            const auto plan = prototype::plan_recognizer_calls(widths,0,widths.size(),true,48,
+                prototype::gpu::recognition_batch,prototype::gpu::pack_width,0,prototype::gpu::pack_width,0);
+            read_rows(recognizer_,recognizer_pace_,order,plan);
+            for (std::size_t j=0; j<sources.size(); ++j) {
+                auto& first = crops[sources[j]];
+                if (leading) {
+                    const auto full = order[2*j], tight = order[2*j+1];
+                    if (!initials.consensus({first.tokens,first.view.validWidth},
+                                            {crops[full].tokens,crops[full].view.validWidth},
+                                            {crops[tight].tokens,crops[tight].view.validWidth},
+                                            same_letter,alphanumeric_initial)) continue;
+                    const auto trusted = !doubtful(full) ? full : tight;
+                    if (trusted==full || !doubtful(tight)) first = std::move(crops[trusted]);
+                } else {
+                    auto& retry = crops[order[j]];
+                    if (initials.confirms(first.tokens,retry.tokens) && !doubtful(order[j])) first = std::move(retry);
+                }
+            }
+            crops.resize(original);
+        };
+        if (initials.distinct) recheck(false);
+        if (turned.empty()) recheck(true);
+    }
+#endif
 
     std::vector<std::vector<prototype::Word>> readings(windows);
     std::vector<prototype::WindowCuts> cuts(windows);
@@ -1567,6 +2340,24 @@ void OcrPipeline::recognize(Page& page) const {
     for (auto& w : raw_words) {
         if (!w.text.empty()) page.result.words.push_back(std::move(w));
     }
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    if (page.simple_layout()) {
+        // Decoding, alternate readings and duplicate suppression can
+        // remove every word in a line even after a confident token pass.
+        std::vector<bool> seen(ordered.size());
+        for (const auto& word : page.result.words) {
+            if (!word.line || word.line > seen.size() || word.needs_verification) {
+                page.result.layout = amd::layout::Route::uncertain;
+                return;
+            }
+            seen[word.line-1] = true;
+        }
+        if (std::ranges::find(seen,false) != seen.end()) {
+            page.result.layout = amd::layout::Route::uncertain;
+            return;
+        }
+    }
+#endif
     auto along_line = [&](const prototype::Word& w) -> float {
         if (w.line >= 1 && w.line <= line_meta.size()) {
             const auto& m = line_meta[w.line - 1];
@@ -1582,6 +2373,13 @@ void OcrPipeline::recognize(Page& page) const {
     });
 
     page.result.reading_text = format_plain_reading_text(page.result.words);
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+    if (page.simple_layout()) {
+        page.reusable.input = std::move(recognition.input);
+        page.reusable.probs = std::move(recognition.probs);
+        page.reusable.scratch.packed = std::move(recognition.scratch.packed);
+    }
+#endif
 }
 
 } // namespace okuread::gpu_ocr

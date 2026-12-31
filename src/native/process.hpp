@@ -55,6 +55,38 @@ class Process {
         {std::lock_guard lock(output_mutex_);output_closed_=true;}output_changed_.notify_all();
     }
 public:
+    // Distinguish an execution block or incompatible image from pipe,
+    // job, memory and other startup failures.
+    struct ImageRejected final : Failure { using Failure::Failure; };
+    static constexpr bool image_rejected(DWORD error) noexcept {
+        switch(error){
+        case ERROR_ACCESS_DENIED:
+        case ERROR_ACCESS_DISABLED_BY_POLICY:
+        case ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY:
+        case ERROR_INVALID_IMAGE_HASH:
+        case ERROR_ELEVATION_REQUIRED:
+        case ERROR_BAD_EXE_FORMAT:
+        case ERROR_EXE_MACHINE_TYPE_MISMATCH:
+        case ERROR_VIRUS_INFECTED:
+        case ERROR_VIRUS_DELETED:
+        case ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION:
+        // Newer Windows SDKs distinguish App Control reputation blocks.
+#ifdef ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS
+        case ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS:
+        case ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA:
+        case ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT:
+        case ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE:
+#endif
+#ifdef ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE
+        case ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE:
+        case ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE:
+        case ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE:
+#endif
+            return true;
+        default:
+            return false;
+        }
+    }
     Process(const std::filesystem::path& path,const std::wstring& args){
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE r{},w{};
         require(CreatePipe(&r,&w,&sa,65536)!=FALSE,"Child input pipe failed.");Handle child_input(r);input_.reset(w);
@@ -75,8 +107,12 @@ public:
         startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput=child_input.value;startup.StartupInfo.hStdOutput=child_output.value;startup.StartupInfo.hStdError=errors.value;
         auto command=L"\""+path.wstring()+L"\" "+args;PROCESS_INFORMATION child{};
-        require(CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,
-            nullptr,path.parent_path().c_str(),&startup.StartupInfo,&child)!=FALSE,"Child could not start.");
+        const auto directory=path.parent_path();
+        if(!CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,
+            nullptr,directory.c_str(),&startup.StartupInfo,&child)){
+            if(image_rejected(GetLastError()))throw ImageRejected("Child could not start.",__LINE__);
+            throw Failure("Child could not start.",__LINE__);
+        }
         process_.reset(child.hProcess);Handle thread(child.hThread);pid_=child.dwProcessId;
         if(!AssignProcessToJobObject(job_.value,process_.value) || ResumeThread(thread.value)==static_cast<DWORD>(-1)){
             TerminateProcess(process_.value,2);WaitForSingleObject(process_.value,1000);throw std::runtime_error("Child containment failed.");

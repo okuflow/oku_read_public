@@ -354,6 +354,7 @@ __device__ bool fetchSteps(const float* p,int classes,bool compact,const int* id
 // space posterior between glyphs. It takes a real blank timestep, cannot
 // displace an emitted glyph, and never crosses a packed slot boundary.
 // The caller opts in only for the pinned dictionary whose final ID is space.
+// The negative ID tells WordSpaces on the host that the model read no space.
 __device__ int compactTokens(const Timesteps& row,int start,int limit,int classes,bool recover_spaces,Token* tokens) {
     int n=0,previous=0,newest=0,split=-1;
     float best=0.f;
@@ -368,7 +369,7 @@ __device__ int compactTokens(const Timesteps& row,int start,int limit,int classe
         } else if(id==previous) {
             tokens[n-1].last=t;
         } else {
-            if(id!=space && best>=.01f)tokens[n++]={space,split,split,best};
+            if(id!=space && best>=.01f)tokens[n++]={-space,split,split,best};
             tokens[n++]={id,t,t,row.score[start+t]};
             newest=id;
             best=0.f;

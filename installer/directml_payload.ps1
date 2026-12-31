@@ -63,8 +63,8 @@ function Get-MsiAssets([bool]$Hybrid, [ValidateSet('x64','arm64')][string]$Targe
     }
     if (!$Hybrid) { return $assets }
     $assets += $pins
-    foreach ($path in 'oku_read_cpu_worker.exe','oku_read_directml_worker.exe','oku_read_vulkan_worker.exe',
-                      'msvcp140_1.dll','vcomp140.dll','licenses/ncnn-LICENSE.txt') {
+    foreach ($path in 'oku_read_amd_worker.exe','oku_read_cpu_worker.exe','oku_read_directml_worker.exe',
+                      'oku_read_vulkan_worker.exe','msvcp140_1.dll','vcomp140.dll','licenses/ncnn-LICENSE.txt') {
         $assets[$path] = @{}
     }
     $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ncnn-manifest.json')).Replace("`r`n","`n")
@@ -83,6 +83,13 @@ function Get-MsiAssets([bool]$Hybrid, [ValidateSet('x64','arm64')][string]$Targe
             $assets["models/ncnn/$task/model.ncnn.$kind"] = @{bytes=$size; sha256=$sha}
         }
     }
+    $weights = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '../tools/amd/qualification.json') -Raw | ConvertFrom-Json -AsHashtable).models
+    foreach ($name in 'det','det_tiny','rec','rec_small') {
+        $pin = $weights["models/amd/$name.bin"]
+        if ($pin.Count -ne 2 -or $pin[0] -le 0 -or $pin[1] -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid AMD pin for $name" }
+        $assets["models/amd/$name.bin"] = @{bytes=$pin[0]; sha256=$pin[1]}
+    }
+    if ($weights.Count -ne 4) { throw 'Unexpected AMD weights.' }
     return $assets
 }
 
@@ -101,7 +108,7 @@ function Assert-DirectMLPayload($Package) {
     if ($null -ne $Package.directml -and $Package.directml -isnot [bool]) { throw 'Invalid DirectML package marker.' }
     $hybrid = $Package.directml -eq $true
     if ($Package.bundled_model_weights -isnot [bool] -or $Package.bundled_model_weights -ne $hybrid) { throw 'Unexpected bundled model policy.' }
-    $markers = @{cpu=$hybrid; vulkan=($hybrid -and !$spark); tensorrt_rtx=$spark}
+    $markers = @{cpu=$hybrid; vulkan=($hybrid -and !$spark); amd=($hybrid -and !$spark); tensorrt_rtx=$spark}
     foreach ($marker in $markers.Keys) {
         if (($null -ne $Package.$marker -and $Package.$marker -isnot [bool]) -or (($Package.$marker -eq $true) -ne $markers[$marker])) {
             throw "Invalid $marker package marker."
@@ -133,6 +140,7 @@ function Assert-DirectMLPayload($Package) {
                 $dependencies -match '^(tensorrt_|nvcuda|cudart|nvrtc|nvinfer|nvonnxparser|cublas|cudnn|nvjitlink)') {
                 throw "Unexpected CUDA imports in $path"
             }
+            if ($dependencies -match '^amdhip64') { throw "Unexpected HIP import in $path" }
             foreach ($dep in $dependencies) {
                 if ($cpu -and $dep -eq 'onnxruntime.dll') { continue }
                 if ($vulkan -and $dep -in 'vulkan-1.dll','vcomp140.dll') { continue }

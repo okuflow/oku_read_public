@@ -1,0 +1,56 @@
+#version 450
+// Check both directions of agreement with Tiny. Any above-threshold
+// response outside a proposed line vetoes the whole page. Each line must
+// also show a well-supported response extending across its ink.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0,std430) readonly buffer Map { float probability[]; };
+layout(binding=1,std430) readonly buffer Regions { ivec4 box[]; };
+layout(binding=2,std430) buffer Evidence { uint stats[]; };
+layout(push_constant) uniform Params {
+    int stride, width, height, ox, oy, divisor, lines, margin;
+    int x0, y0, x1, y1;
+} p;
+
+void main() {
+    int x=int(gl_GlobalInvocationID.x), y=int(gl_GlobalInvocationID.y);
+    float v=probability[y*p.stride+x];
+    if(!(v>=0.0 && v<=1.0)) {
+        atomicOr(stats[0],1u);
+        return;
+    }
+    if(x>=p.width || y>=p.height || v<.1) return;
+    int u=(x+p.ox)*p.divisor+p.divisor/2;
+    int t=(y+p.oy)*p.divisor+p.divisor/2;
+    int line=-1, distance=65536;
+    ivec4 region=ivec4(0);
+    for(int i=0;i<p.lines;++i) {
+        ivec4 b=box[i];
+        // The lines are sorted by ink top. Padding can vary, so only
+        // stop once even the largest possible padding is too small.
+        if(t<b.y-p.margin-32) break;
+        if(t<b.y-p.margin || u<b.x-p.margin || u>=b.z+p.margin || t>=b.w+p.margin) continue;
+        // Prefer the nearest region when detector tolerances overlap.
+        int d=max(0,max(b.y-t,t+1-b.w))+max(0,max(b.x-u,u+1-b.z));
+        if(d<distance) {
+            line=i;
+            region=b;
+            distance=d;
+            if(d==0) break;
+        }
+    }
+    if(line<0) {
+        atomicOr(stats[1],1u);
+        return;
+    }
+    if(x+p.ox<p.x0 || x+p.ox>=p.x1 || y+p.oy<p.y0 || y+p.oy>=p.y1) return;
+    int j=8*(line+1);
+    atomicAdd(stats[j],1u);
+    atomicMax(stats[j+1],floatBitsToUint(v));
+    int bin=clamp((u-region.x)*16/max(1,region.z-region.x),0,15);
+    atomicOr(stats[j+2],1u<<bin);
+    if(v>=.3) {
+        bool left=2*u<region.x+region.z;
+        atomicAdd(stats[j+(left?3:5)],1u);
+        atomicAdd(stats[j+(left?4:6)],uint(t-region.y+p.margin));
+    }
+}

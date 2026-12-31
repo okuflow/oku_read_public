@@ -600,9 +600,9 @@ void ctc_spaces(Stream& stream) {
         decode(packed,true);
         const auto* out=emitted.get();
         require(observed.get()[0]==6 && out[0].id==1 && out[0].last==2 &&
-                out[1].id==3 && out[1].first==4 && out[1].last==4 && out[1].confidence==.3F &&
+                out[1].id==-3 && out[1].first==4 && out[1].last==4 && out[1].confidence==.3F &&
                 out[2].id==1 && out[3].id==3 && out[3].first==7 && out[4].id==2 && out[5].id==1,
-                "Recovered space changed a repeated glyph, a real space or the valid prefix.");
+                "Recovered space has no mark or changed a repeated glyph, a real space or the valid prefix.");
         if(packed)require(observed.get()[1]==1 && observed.get()[2]==1 && out[14].id==1 && out[14].first==1,
                           "Recovered a space across a slot boundary.");
     }

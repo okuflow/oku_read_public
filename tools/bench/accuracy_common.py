@@ -302,8 +302,12 @@ def provenance(exe, *, gpu=True):
         return value[1].strip() if value else ''
     directory = Path(__file__).parent
     sources = [*directory.glob('accuracy_*.*'), directory / 'ocr_fixtures.py']
-    if exe.stem == 'oku_read_ocr_accuracy':
+    if exe.stem in ('oku_read_ocr_accuracy', 'oku_read_directml_accuracy', 'oku_read_winml_cgc_accuracy'):
         sources += list(directory.glob('ocr_*.*'))
+        if exe.stem in ('oku_read_directml_accuracy', 'oku_read_winml_cgc_accuracy'):
+            sources += [directory / 'compare_winml.py', directory / 'portable_accuracy_main.cpp']
+        if exe.stem == 'oku_read_winml_cgc_accuracy':
+            sources += list(directory.glob('winml_cgc*.*'))
     else:
         sources += [*directory.glob('rerender_*.*'), directory.parent / 'prototype' / 'rerender_fit.hpp']
     scripts = {p.name: digest(p) for p in sources if p.suffix in ('.py', '.cpp', '.hpp')}

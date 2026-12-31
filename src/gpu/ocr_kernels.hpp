@@ -21,7 +21,7 @@ namespace okuread::gpu_ocr {
 
 #ifdef OKUREAD_USE_CPU
 namespace backend = cpu;
-#elif defined(OKUREAD_USE_DIRECTML)
+#elif defined(OKUREAD_USE_D3D12)
 namespace backend = directml;
 #else
 namespace backend = vulkan;
@@ -106,6 +106,7 @@ struct DetectPostJob {
 struct DetectScratch {
     Buffer labels, components, summary;
     std::vector<Buffer> status, quads;
+    std::uint32_t reserve_pixels{}; // Optional capacity for a later tile on this page.
 };
 
 // Boxes of the regions that a proposer marked in one map, in map pixels.
@@ -140,7 +141,11 @@ struct QuadBuffer {
 // CTC readback for [samples, steps]. space_scores holds the posterior of the
 // final (space) class, the only non-winning probability compaction needs.
 struct ArgmaxScratch {
+#ifdef OKUREAD_USE_D3D12
+    Buffer packed; // three consecutive arrays addressed by root UAV offsets
+#else
     Buffer ids, scores, spaces;
+#endif
 };
 
 struct ArgmaxResult {
@@ -160,7 +165,7 @@ struct CompactResult {
 // Throws unless every shared row names existing quads in ascending columns.
 void check_rows(std::span<const DetectQuad> quads);
 
-// Own the interval between preprocessing and synchronous postprocessing.
+// Own the queued work from the first input through the last score readback.
 // Destroy this before releasing the tile/crop buffers or pipeline objects.
 class InferenceBatch {
 public:
@@ -171,21 +176,50 @@ public:
     void readback_complete() noexcept {}
 #else
     ~InferenceBatch();
-    void preprocess(const Context& ctx, std::span<const Context::DispatchStep> steps);
+    void enqueue(const Context& ctx, std::span<const Context::DispatchStep> steps);
     void readback_complete() noexcept { pending_ = nullptr; }
 private:
     const Context* pending_{};
 #endif
 };
 
+#ifdef OKUREAD_USE_D3D12
+// One compact readback for consecutive calls to the same recognizer. Each
+// call consumes the previous probabilities before the next one overwrites
+// them. The guard drains the queue on error or cancellation.
+class ArgmaxReadback {
+public:
+    ArgmaxReadback(ArgmaxScratch& scratch, int rows, int steps, int classes)
+        : storage_(scratch), rows_(rows), steps_(steps), classes_(classes) {}
+
+    InferenceBatch pending;
+
+private:
+    friend class OcrKernels;
+    ArgmaxScratch& storage_;
+    int rows_, steps_, classes_;
+    int written_{};
+};
+#endif
+
 class OcrKernels {
 public:
     explicit OcrKernels(const Context& context);
+#ifdef OKUREAD_USE_D3D12
+    // For an empty page scratch set. Normal growth still handles a failed reservation.
+    void reserve_detector(Buffer& input, Buffer& map, DetectScratch& scratch, std::uint64_t map_bytes) const;
+#endif
 
     // Reads the pixels under each frame, clamped to the image. The caller
     // submits only words that no privacy mask touches.
     [[nodiscard]] std::vector<WordInk> measure_words(const Buffer& pixels, int width, int height,
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+                                                     std::span<const WordFrame> words,
+                                                     const Buffer* retired = nullptr,
+                                                     bool retry_palette = false) const;
+#else
                                                      std::span<const WordFrame> words) const;
+#endif
 
     // BGRA8 pixels -> NCHW float[3 * out_h * out_w] on device.
     void normalize_detect(const Buffer& bgra_pixels, int img_w, int img_h,
@@ -245,6 +279,11 @@ public:
     [[nodiscard]] ArgmaxResult decode_argmax(const Buffer& probs, int samples, int steps, int classes,
                                              std::size_t sample_stride = 0, ArgmaxScratch* scratch = nullptr,
                                              bool logits = false) const;
+#ifdef OKUREAD_USE_D3D12
+    // Appends samples. Only the last call waits and returns all rows.
+    [[nodiscard]] ArgmaxResult append_argmax(ArgmaxReadback& group, const Buffer& probs, int samples,
+                                             std::size_t sample_stride = 0, bool logits = false) const;
+#endif
     void decode_argmax(const Buffer& probs, int samples, int steps, int classes,
                        std::vector<int>& out_ids,
                        std::vector<float>& out_scores) const;

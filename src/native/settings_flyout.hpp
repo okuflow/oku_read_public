@@ -150,7 +150,8 @@ class SettingsFlyout
         return choices.at(static_cast<std::size_t>(SendMessageW(combo, CB_GETCURSEL, 0, 0))).milliseconds;
     }
     void selection_changed();
-    void populate_ocr_engines();
+    [[nodiscard]] std::wstring engine_status_line(bool include_active = true) const;
+    void populate_ocr_engines(bool include_active = true);
     void ocr_engine_edited(unsigned index);
     void arrange();
     [[nodiscard]] int rule_height() const noexcept { return std::max(1, input_.style->scale(1)); }

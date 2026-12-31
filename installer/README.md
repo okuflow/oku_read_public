@@ -7,9 +7,10 @@ without signing in or running JavaScript.
 
 | Package | Release preset | Workers |
 | --- | --- | --- |
-| x64 MSI | `msvc-hybrid` | TensorRT/CUDA, DirectML, Vulkan, CPU |
+| x64 MSI | `msvc-hybrid` | TensorRT/CUDA, AMD HIP, DirectML, Vulkan, CPU |
+| ARM64 MSI | `msvc-spark` | CUDA with TensorRT for RTX, DirectML, CPU |
 | x64 MSI with `--cuda-only` | `msvc-prototype` | TensorRT/CUDA |
-| x64 portable ZIP | `msvc-directml` | DirectML, Vulkan, CPU |
+| x64 portable ZIP | `msvc-amd` | AMD HIP, DirectML, Vulkan, CPU |
 | ARM64 portable ZIP | `msvc-arm64` | DirectML, CPU |
 
 ## MSI
@@ -27,6 +28,7 @@ installs or launches.
 
 A CUDA-only package requires `OKUREAD_ENABLE_DIRECTML=OFF` and
 `OKUREAD_ENABLE_VULKAN=OFF` at configure time and `--cuda-only` at packaging.
+Use the `msvc-prototype` preset for it, which has no AMD worker.
 Use the same shipping CUDA targets for both MSIs. The packaging command
 below uses PowerShell variables for the local input paths. Use a fresh
 output directory below work storage for every invocation.
@@ -77,7 +79,17 @@ eight model sizes and hashes. Vulkan shares the Medium dictionary and
 uses the system `vulkan-1.dll`. The package includes `licenses/ncnn-LICENSE.txt`
 and `vcomp140.dll` from the `Microsoft.VC*.OpenMP` directory beside the x64
 `Microsoft.VC*.CRT` directory. Pass `--openmp <directory>` to override that
-location. A CUDA-only MSI omits this entire offline payload. No package
+location.
+
+Also on x64, `oku_read_amd_worker.exe` holds the HIP kernels for all supported
+Radeon chips and uses the four weight files under `models/amd`. The build needs
+LLVM 21.1.8 with the AMDGPU backend but no Radeon, driver or SDK.
+`tools/ci/portable_inputs.py --amd` stages that compiler in `<work>/host`. The
+graphics driver supplies the HIP runtime, so no package contains it. Packaging
+checks the weights against [`tools/amd/qualification.json`](../tools/amd/README.md#test-on-a-radeon-and-release-without-one)
+and stops if the AMD worker changed since its last test on a Radeon.
+
+A CUDA-only MSI omits this entire offline payload. No package
 includes device plans.
 
 ## Portable ZIP
@@ -135,7 +147,7 @@ optional Tiny/Small files over HTTPS, verifies sizes and full SHA-256 hashes,
 copies the verified dictionary and activates the generation. Fresh downloads
 require connectivity. CUDA-only setup retains the download path even without
 an NVIDIA GPU. The first requested CUDA read prepares missing plans offline,
-with an accessible progress card and Cancel. DirectML, Vulkan and CPU need no TensorRT plans.
+with an accessible progress card and Cancel. The other workers need no TensorRT plans.
 
 Opting in with `OKUREAD_PREPARE_GPU=1` also checks display routing and kernel
 support, builds local plans and validates them in a fresh process. The usual

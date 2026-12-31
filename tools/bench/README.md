@@ -583,6 +583,152 @@ scored. Later reads are timing samples. `OKUREAD_BENCH_BUDGET_MIB` sets the
 DirectML memory budget. Results for all suites are in
 [decision 0031](../../docs/decisions/0031-portable-gpu-worker.md#tiny-and-small-models).
 
+### Compare the Windows ML runtime
+
+[compare_winml.py](compare_winml.py) runs a trusted DirectML accuracy executable
+with two local sets of DLLs. The reference uses the shipping ONNX Runtime
+1.24.4. The candidate uses ONNX Runtime 1.30.1 from
+[Microsoft.Windows.AI.MachineLearning 2.6.93](https://www.nuget.org/packages/Microsoft.Windows.AI.MachineLearning/2.6.93).
+Both run DirectML. The script never registers or downloads a provider, starts
+the app, captures the desktop or changes a build or an installed file.
+
+Use a Windows account with a DirectML-capable GPU. Prepare the standard
+[DirectML build](../../docs/decisions/0031-portable-gpu-worker.md#windows-build)
+and place the unmodified NuGet package in
+`.work/deps/winml/microsoft.windows.ai.machinelearning.2.6.93.nupkg`.
+The two runtime layouts use fresh temporary directories under the work
+folder. The script checks the package, reference DLLs, dictionary, four
+model hashes and both executable copies. Use `--build` and `--package` for
+other paths under that folder. For a native ARM64 build, add `--arch arm64`.
+
+```powershell
+cmake --build .work/build/msvc-directml --target oku_read_directml_accuracy
+python -B tools/bench/compare_winml.py --suite generated
+python -B tools/bench/compare_winml.py --suite screens desktop numeric --timing-runs 5
+```
+
+`generated` selects 30 suites with overlapping cases. Add `user-hard`
+explicitly for the reported screens in a private checkout. Every image gets a
+fresh read, including images from refresh sequences. The report under
+`.work/evidence/winml-*/results.json` uses page indices. It contains no images,
+references or recognized text. An accuracy difference is a result. A changed
+adapter, mismatched models or inconsistent repeats invalidate the run.
+Both Windows ML comparisons save `results.json` after each suite. An
+interrupted run can still show the suites it finished. Use only reports
+with `complete` set to `true` for final comparisons.
+
+With `--timing-runs`, the two workers alternate first position on each
+page and reverse order in the second round. Each page gets one initial
+read and then the requested number of warm reads. Only pages with equal
+documents, tile and crop counts and resident models in both rounds enter
+the timing summary. The ratio divides the reference median by the candidate
+median within each pair. Values above 1 favor the candidate. Timing covers
+OCR through document assembly and model retention, excluding fixture upload.
+The report keeps initial analysis and worker setup times separate. DirectML
+workers use DXGI for adapter identification and memory accounting, so these
+measurements do not require NVIDIA tools.
+
+To compare changes to the worker itself, save a trusted copy of the earlier
+`oku_read_directml_accuracy.exe` under the work folder before rebuilding.
+Supply the copy with `--baseline-exe` and select one runtime for both workers.
+For example, after saving the old build under `.work/before`, run
+
+```powershell
+$old = ".work/before/oku_read_directml_accuracy.exe"
+python -B tools/bench/compare_winml.py --baseline-exe $old --worker-runtime winml --suite desktop small-desktop --timing-runs 7
+python -B tools/bench/compare_winml.py --baseline-exe $old --worker-runtime directml --suite generated
+```
+
+Each arm uses its own copy of the same verified models and runtime files.
+The report includes both worker hashes. Record the earlier commit and build
+flags when saving the executable. The DirectML-only comparison needs no
+Windows ML package.
+
+To time explicit preload separately, use a development worker with its
+matching runtime and model files. The existing window-free protocol test
+prints the elapsed time from sending the request to receiving the reply.
+It starts a fresh process with two generated 640 × 192 displays. Compare
+repeated runs in both orders. The measurement includes device setup and
+graph preparation, before the first inference. It has no pass threshold.
+
+```powershell
+ctest --test-dir .work/build/msvc-directml -V -L "^window-free$" -R "^directml_worker_protocol$"
+```
+
+### Test the Windows ML cross-vendor compiler
+
+[winml_cgc.py](winml_cgc.py) compares the same DirectML reference with
+the experimental [Windows ML CGC backend](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/runtime/model-compilation-execution).
+This is a separate, x64-only test executable for generated inputs. It shares
+the Direct3D 12 preprocessing, recognition schedule, score reduction and Read
+document assembly with the worker. It never asks the Windows provider catalog
+to install an engine. Nothing from this target is staged for the application.
+
+Use an x64 developer shell and the configured Release DirectML tree above.
+Only an explicit build of `oku_read_winml_cgc_accuracy` compiles CGC.
+The target is absent when `OKUREAD_INSTALLED_LAYOUT` or
+`OKUREAD_BUILD_INSTALLER` is on, even with an SDK path in the CMake cache.
+In addition to the usual benchmark dependencies, use Python with
+`onnx==1.24.0`, `numpy==1.26.4` and `protobuf==7.37.1` for the model rewrite.
+Place the two unmodified NuGet packages below in `.work/deps/winml/`.
+The script checks SHA-256 before extracting either package.
+
+- [microsoft.windows.ai.machinelearning.2.9.42-experimental.nupkg](https://api.nuget.org/v3-flatcontainer/microsoft.windows.ai.machinelearning/2.9.42-experimental/microsoft.windows.ai.machinelearning.2.9.42-experimental.nupkg)
+- [microsoft.direct3d.d3d12.1.620.1.nupkg](https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.1/microsoft.direct3d.d3d12.1.620.1.nupkg)
+
+```powershell
+python -B tools/bench/winml_cgc.py --prepare-sdk
+$sdk = (Resolve-Path .work/deps/winml-cgc-2.9.42).ProviderPath
+cmake -S . -B .work/build/msvc-directml "-DOKUREAD_WINML_CGC_SDK=$sdk"
+cmake --build .work/build/msvc-directml --target oku_read_winml_cgc_accuracy
+python -B tools/bench/winml_cgc.py --suite screens --case-index 1 --timing-runs 25
+python -B tools/bench/winml_cgc.py --form durable --suite screens --case-index 1 --timing-runs 25
+python -B tools/bench/winml_cgc.py --reuse-programs --suite screens --case-index 1 --timing-runs 25
+```
+
+The default `--form device` compiles for the selected GPU and software
+versions. With `--form durable`, Windows ML generates portable CGIR bytecode
+and finishes compilation at load time. Compare the entire initial read
+across forms because the same work can move between stages. The examples
+use 25 warm reads because some driver work can carry over into the first
+few repeats. Keep those reads in the reported distribution.
+
+The index starts at zero in each selected suite. Omit it to test every
+page in that suite. Each new shape requires device compilation. The worker
+overlaps compilation of the fixed recognizers with the first detection.
+All compilation and driver startup during a read count toward initial
+analysis time. Each round starts fresh processes. By default each worker
+compiles its own programs. The OS and driver may reuse their own caches.
+
+The optional `--reuse-programs` test keeps the first process's compiled
+programs in memory for the second process. It needs a single `--case-index`
+and a positive `--timing-runs` count. It reserves four 96 MiB mappings,
+one per model, and requires a single shape per used model. A new process
+checks the bytes against the original compiler's SHA-256 for that shape
+before loading them. It also checks the original and rewritten ONNX files
+again. A verified reload skips ONNX import and can prepare the known
+medium detector in parallel with the Tiny detector. The benchmark discards
+the mappings after each suite.
+It shares no frames, intermediate tensors or recognized text this way.
+Compare `cold_ms` across rounds for startup, including program transfer,
+pipeline construction and any driver compilation. The second round can also
+benefit from warm OS and driver caches.
+
+The first execution of each new shape runs synchronously to verify placement.
+Subsequent submissions put the completion fence on the OCR queue, so the CPU
+can schedule postprocessing before inference finishes. The worker waits
+before rebinding or resubmitting that pipeline. Add `--sync` to wait on the
+CPU after every inference. Both modes use the same score readback groups.
+
+The script stages model copies with explicit padding, single-use convolution
+biases and a topological node order. The worker checks the original and
+rewritten models against separate pins. It requires full GPU placement on
+the same adapter. In `.work/evidence/winml-cgc-*/results.json`, the
+`stages` array gives compilation, loading, first-run diagnostics and subgraph
+counts. Implementation 2 means a D3D12 driver and 4 means DirectML. Entries
+for one shape share a first-run time. Count it once. Subgraph counts do
+not measure the share of GPU time.
+
 ## Comparing accelerator latency
 
 Use [the GPU worker comparison instructions](../../docs/decisions/0031-portable-gpu-worker.md#reproduce-the-comparisons)

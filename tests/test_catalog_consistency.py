@@ -99,7 +99,7 @@ def registered_test_names_for(platform: str) -> set[str]:
     files = [ROOT / "CMakeLists.txt", ROOT / "cmake" / "Core.cmake", ROOT / "cmake" / "CpuTests.cmake"]
     if platform == "windows":
         files.extend([ROOT / "cmake" / "Native.cmake", ROOT / "cmake" / "Prototype.cmake",
-                      ROOT / "cmake" / "DirectML.cmake"])
+                      ROOT / "cmake" / "DirectML.cmake", ROOT / "cmake" / "AmdTests.cmake"])
     if platform == "linux":
         files.append(ROOT / "cmake" / "LinuxTensorRT.cmake")
     files.append(ROOT / "cmake" / "VulkanKernels.cmake")

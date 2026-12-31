@@ -1,6 +1,7 @@
 #ifdef _WIN32
 
 #include "win_capture.hpp"
+#include "../gpu/queue_receipt.hpp"
 
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -36,6 +37,7 @@ static_assert(sizeof(LUID) == 8, "Win32 LUID must be 8 bytes.");
 constexpr std::uint32_t kMaxDimension = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 constexpr std::uint32_t kFrameWaitTimeoutMs = 5000u;
 constexpr std::uint32_t kSyncTimeoutMs = 5000u;
+constexpr std::uint32_t kRecoveryTimeoutMs = 2000u;
 constexpr std::uint64_t kCachedSharedTextureLimitBytes = 128ULL * 1024ULL * 1024ULL;
 
 // Single-dispatch SM 5.0 compute shader used when width * 4 is not a multiple
@@ -498,12 +500,37 @@ struct D3D11SyncResources {
     }
 };
 
+template<class Fence, class Signal>
+bool recover_copy(Fence* fence, std::uint64_t& serial, Signal signal) noexcept {
+    // A busy GPU can finish the copy just after its own budget. The caller
+    // then still reports the failed capture and keeps its models.
+    const auto deadline = Clock::now() + std::chrono::milliseconds(kRecoveryTimeoutMs);
+    return gpu_fence::queue_receipt(++serial, signal,
+        [&] { return fence->GetCompletedValue(); },
+        [&] {
+            if (Clock::now() >= deadline) return false;
+            Sleep(1);
+            return true;
+        });
+}
+
+// Removal signals every fence, even for incomplete copies. A removed device
+// does no more work, so DirectML reports it as the cause of the failure. HIP
+// has its own queue on the same adapter: there the guard stays armed.
+template<class Recover>
+void report_removal([[maybe_unused]] gpu_fence::PendingCopy<Recover>& pending) noexcept {
+#ifndef OKUREAD_USE_AMD
+    pending.complete();
+#endif
+}
+
 void d3d_copy_and_prove_complete(D3D11SyncResources& sync,
                                  ID3D11Texture2D* source,
                                  SharedTextureSlot& dst,
                                  WinCaptureTiming& timing) {
     const auto copy_start = Clock::now();
-    if (sync.fence_value >= UINT64_MAX - 1) {
+    // Reserve one additional fence value for recovery.
+    if (sync.fence_value >= UINT64_MAX - 2) {
         throw WinCaptureError("D3D11 copy fence counter exhausted.", WinCaptureError::Stage::d3d_copy);
     }
 
@@ -514,6 +541,16 @@ void d3d_copy_and_prove_complete(D3D11SyncResources& sync,
 
     sync.context->Begin(sync.query_disjoint.get());
     sync.context->End(sync.query_begin.get());
+    // The D3D12 queue cannot prove that this D3D11 copy finished. Drain
+    // the producing context before the caller may close the WGC frame.
+    const auto deadline = Clock::now() + std::chrono::milliseconds(kSyncTimeoutMs);
+    gpu_fence::PendingCopy pending([&]() noexcept {
+        return recover_copy(sync.d3d11_fence.get(), sync.fence_value, [&](std::uint64_t value) {
+            const auto status = sync.context4->Signal(sync.d3d11_fence.get(), value);
+            sync.context->Flush();
+            return SUCCEEDED(status);
+        });
+    });
     sync.context->CopyResource(dst.d3d11_texture.get(), source);
     sync.context->End(sync.query_end.get());
     sync.context->End(sync.query_disjoint.get());
@@ -525,10 +562,10 @@ void d3d_copy_and_prove_complete(D3D11SyncResources& sync,
              "ID3D11Fence::SetEventOnCompletion", WinCaptureError::Stage::d3d_copy);
     sync.context->Flush();
 
-    const auto deadline = Clock::now() + std::chrono::milliseconds(kSyncTimeoutMs);
     for (;;) {
         const std::uint64_t completed = sync.d3d11_fence->GetCompletedValue();
         if (completed == UINT64_MAX) {
+            report_removal(pending);
             throw_hr("ID3D11Fence::GetCompletedValue(device_removed)",
                      DXGI_ERROR_DEVICE_REMOVED, WinCaptureError::Stage::d3d_copy);
         }
@@ -547,6 +584,7 @@ void d3d_copy_and_prove_complete(D3D11SyncResources& sync,
         }
     }
 
+    pending.complete();
     timing.d3d_copy_ms = elapsed_ms(copy_start);
     timing.used_keyed_mutex = false;
 
@@ -927,48 +965,40 @@ Buffer copy_shared_texture_to_d3d12_buffer(const Context& ctx,
     check_hr(dx.cmd_list->Close(), "ID3D12GraphicsCommandList::Close", WinCaptureError::Stage::dx_copy);
     cmd_open = false;
 
+    if (dx.fence_value >= UINT64_MAX - 2) {
+        throw WinCaptureError("D3D12 copy fence counter exhausted.", WinCaptureError::Stage::dx_copy);
+    }
+    if (!ResetEvent(dx.fence_event.get())) {
+        throw_hr("ResetEvent(d3d12_fence)", HRESULT_FROM_WIN32(GetLastError()), WinCaptureError::Stage::dx_copy);
+    }
     if (d3d11_done_fence && d3d11_done_value > 0) {
         check_hr(ctx.queue()->Wait(d3d11_done_fence, d3d11_done_value),
                  "ID3D12CommandQueue::Wait(shared_d3d11_fence)", WinCaptureError::Stage::dx_copy);
     }
 
     ID3D12CommandList* lists[1] = {dx.cmd_list.get()};
+    const auto deadline = Clock::now() + std::chrono::milliseconds(kSyncTimeoutMs);
+    gpu_fence::PendingCopy pending([&]() noexcept {
+        return recover_copy(dx.fence.get(), dx.fence_value, [&](std::uint64_t value) {
+            return SUCCEEDED(ctx.queue()->Signal(dx.fence.get(), value));
+        });
+    });
     ctx.queue()->ExecuteCommandLists(1, lists);
-
-    auto drain_queue_safely = [&]() noexcept {
-        try {
-            ctx.wait_idle();
-        } catch (...) {
-        }
-    };
-
-    if (dx.fence_value >= UINT64_MAX - 1) {
-        drain_queue_safely();
-        throw WinCaptureError("D3D12 copy fence counter exhausted.", WinCaptureError::Stage::dx_copy);
-    }
-    if (!ResetEvent(dx.fence_event.get())) {
-        const DWORD err = GetLastError();
-        drain_queue_safely();
-        throw_hr("ResetEvent(d3d12_fence)", HRESULT_FROM_WIN32(err), WinCaptureError::Stage::dx_copy);
-    }
 
     const std::uint64_t target_value = ++dx.fence_value;
     const HRESULT sig_hr = ctx.queue()->Signal(dx.fence.get(), target_value);
     if (FAILED(sig_hr)) {
-        drain_queue_safely();
         throw_hr("ID3D12CommandQueue::Signal", sig_hr, WinCaptureError::Stage::dx_copy);
     }
     const HRESULT evt_hr = dx.fence->SetEventOnCompletion(target_value, dx.fence_event.get());
     if (FAILED(evt_hr)) {
-        drain_queue_safely();
         throw_hr("ID3D12Fence::SetEventOnCompletion", evt_hr, WinCaptureError::Stage::dx_copy);
     }
 
-    const auto deadline = Clock::now() + std::chrono::milliseconds(kSyncTimeoutMs);
     for (;;) {
         const std::uint64_t completed = dx.fence->GetCompletedValue();
         if (completed == UINT64_MAX) {
-            drain_queue_safely();
+            report_removal(pending);
             throw_hr("ID3D12Fence::GetCompletedValue(device_removed)",
                      DXGI_ERROR_DEVICE_REMOVED, WinCaptureError::Stage::dx_copy);
         }
@@ -977,21 +1007,18 @@ Buffer copy_shared_texture_to_d3d12_buffer(const Context& ctx,
         }
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
         if (remaining <= 0) {
-            // Ensure the GPU is no longer referencing any temporary resources
-            // before stack RAII destroys them (Windows TDR bounds real hangs).
-            drain_queue_safely();
             throw_hr("ID3D12Fence(dx_copy_timeout)",
                      DXGI_ERROR_WAIT_TIMEOUT, WinCaptureError::Stage::dx_copy);
         }
         const DWORD wait_res = WaitForSingleObject(dx.fence_event.get(), static_cast<DWORD>(remaining));
         if (wait_res == WAIT_FAILED) {
             const DWORD err = GetLastError();
-            drain_queue_safely();
             throw_hr("WaitForSingleObject(d3d12_fence)",
                      HRESULT_FROM_WIN32(err), WinCaptureError::Stage::dx_copy);
         }
     }
 
+    pending.complete();
     timing.dx_copy_ms = elapsed_ms(copy_start);
     return out_buf;
 }

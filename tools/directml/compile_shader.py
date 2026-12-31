@@ -80,6 +80,10 @@ def main() -> int:
     parser.add_argument("--symbol", required=True)
     parser.add_argument("--work-dir", type=pathlib.Path, required=True, help="keeps the .spv, .hlsl and .dxil")
     parser.add_argument("--header", type=pathlib.Path, required=True)
+    parser.add_argument("--parallel-boxes", action="store_true",
+                        help="use cooperative detector box scoring in the AMD worker")
+    parser.add_argument("--retry-palette", action="store_true",
+                        help="enable a staggered word sampling grid for adaptive AMD layouts")
     args = parser.parse_args()
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -87,7 +91,10 @@ def main() -> int:
     spirv, hlsl, dxil = (args.work_dir / f"{args.symbol}.{ext}" for ext in ("spv", "hlsl", "dxil"))
     try:
         # Same target and optimization level as cmake/VulkanKernels.cmake.
-        run(args.glslc, "--target-env=vulkan1.1", "-O", args.source, "-o", spirv)
+        defines = ["-DOKUREAD_PARALLEL_BOXES=1"] if args.parallel_boxes else []
+        if args.retry_palette:
+            defines.append("-DOKUREAD_RETRY_PALETTE=1")
+        run(args.glslc, "--target-env=vulkan1.1", "-O", *defines, args.source, "-o", spirv)
         run(args.spirv_cross, spirv, "--hlsl", "--shader-model", "60",
             "--hlsl-force-storage-buffer-as-uav", "--output", hlsl)
         hlsl.write_text(fix_hlsl(hlsl.read_text(encoding="utf-8")), encoding="utf-8")

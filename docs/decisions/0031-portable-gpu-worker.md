@@ -1,7 +1,7 @@
 # 0031 — GPU worker selection and portable OCR
 
 Use CUDA and TensorRT first on supported Windows RTX systems. The Windows
-x64 fallbacks are DirectML, Vulkan and CPU, in order. Linux has offscreen
+x64 fallbacks are AMD HIP, DirectML, Vulkan and CPU, in order. Linux has offscreen
 Vulkan (ncnn) and CPU workers. Decisions [0028](0028-linux-build.md) and
 [0029](0029-cross-platform-architecture.md) describe the Linux port and the
 shared process boundary. All paths operate locally.
@@ -27,7 +27,61 @@ runs on DirectX GPUs. For an NPU, investigate a separate ONNX Runtime provider.
 [Windows ML](https://learn.microsoft.com/en-us/windows/ai/new-windows-ml/supported-execution-providers)
 lists QNN for Qualcomm, VitisAI for AMD and OpenVINO for Intel. Hardware,
 driver, operator coverage, precision, model conversion, licensing and offline
-deployment need independent qualification. Do not enable runtime downloads.
+deployment need independent qualification. OCR workers stay offline.
+
+### Windows HIP worker
+
+The [AMD worker](../../tools/amd/README.md) is an Automatic candidate
+between TensorRT and DirectML in the x64 packages. It requires a compatible
+system HIP runtime and a D3D12 adapter whose LUID matches the HIP device.
+The worker tests actual arithmetic and shared memory transfers before
+readiness. The application and decoder load no HIP code. Existing engine
+preferences stay unchanged.
+
+The packages build this worker from source each time, on PCs without a Radeon.
+A committed record holds the digests of the sources that passed on a card.
+Packaging stops when they differ. A change that leaves the AMD worker alone
+therefore needs no Radeon, and a change to it cannot ship untested.
+
+Only Navi 24 has been tested. Every other supported Radeon must read a
+generated word with all four models at each worker start. This takes about 0.2
+seconds on an RX 6500 XT. A wrong result continues with DirectML. Shipping
+only for Navi 24 would have left out most Radeon owners. Shipping without the
+check could have shown wrong text on a chip that nobody has tested.
+
+This worker uses the Direct3D capture path below. D3D12 prepares tensors
+and reduces detector maps. HIP runs the four pinned models using offline
+code objects and packed weights. Only compact results cross to the host.
+The model timers apply as described in [0009](0009-installed-models-and-retention.md).
+
+The optional adaptive policy can propose horizontal text lines from a
+full-resolution scan and verify them against a whole-screen Tiny map.
+It can change text and geometry. It falls back within the same captured
+page when the checks disagree. The comparison build keeps the same HIP
+engine with the conventional detector policy. Qualify the two separately.
+
+On RDNA 2 the Medium recognizer uses 8-bit projections with a bias
+correction calibrated on generated text. The detectors and the Small
+recognizer keep half precision because INT8 changed reading order or saved
+no time. Judge a change like this by words, labels and reading order on
+whole pages. Tensor error alone did not predict lost accents.
+
+HIP runs any tensor size, so the AMD detectors leave out tile margins and
+whole tiles without content. The page scan that looks for text lines also
+shows where the page has no edges. Once Tiny has found the text on a page,
+Medium can leave out drawings too. The tile grid, seams and merge order stay
+the same. Both detectors weigh channels by a mean over the whole map. The
+mean therefore counts the omitted cells as blank ones. Without that
+correction, generated pages lost about two exact labels for each one gained.
+
+Every worker filters the spaces that the decoder adds at a one percent
+score. Labeled gaps of generated pages showed that most were wrong. The
+TensorRT worker marks them on the GPU, and the CPU applies the shared rule to
+the tokens that it already receives. On 792 pages this took TensorRT from
+3,688 to 3,638 word errors, with the same 477 exact labels. The gain is small
+and comes mostly from letter-spaced text. Without the second reading for a
+high-scoring space there were 3,608, but one page made that difference and
+three exact labels were lost.
 
 ## Execution
 

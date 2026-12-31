@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import zipfile
 
-from build_msi import Payload, digest, ncnn_assets, verify, verify_staged
+from build_msi import amd, Payload, digest, ncnn_assets, verify, verify_staged
 from build_portable import verify_archive
 
 
@@ -16,12 +16,12 @@ def verify_draft(folder: Path, version: str, arch: str):
     report = json.loads((folder / f"portable-{arch}-manifest.json").read_bytes())
     policy = dict(schema=1, version=version, arch=arch, installed_layout=True, runtime_offline=True,
                   bundled_model_weights=True, bundled_device_plans=False, cpu=True, directml=True,
-                  vulkan=arch == "x64", cuda=False, zip=name, zip_bytes=path.stat().st_size,
+                  vulkan=arch == "x64", amd=arch == "x64", cuda=False, zip=name, zip_bytes=path.stat().st_size,
                   zip_sha256=digest(path))
     if any(type(report.get(k)) is not type(v) or report[k] != v for k, v in policy.items()):
         raise ValueError(f"Invalid {arch} archive identity or policy")
     rows = report["payload"]
-    if sum(row["bytes"] for row in rows) > 512 * 1024 * 1024:
+    if sum(row["bytes"] for row in rows) > 640 * 1024 * 1024:
         raise ValueError("Portable payload exceeds the release limit")
     verify_archive(path, rows, arch)
     # verify_archive already requires the exact allowlist for this architecture.
@@ -35,7 +35,7 @@ def verify_draft(folder: Path, version: str, arch: str):
             payload.record(row["path"], row["sha256"])
         verify_staged(payload.root, arch)
         if arch == "x64":
-            for relative, pin in ncnn_assets().items():
+            for relative, pin in (ncnn_assets() | amd.amd_assets()).items():
                 verify(payload.root / relative, pin)
         if payload.audit(hybrid=True, arch=arch) != report["imports"]:
             raise ValueError(f"Incorrect import inventory for {arch}")
@@ -47,5 +47,7 @@ if __name__ == "__main__":
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--version", required=True)
     args = parser.parse_args()
+    # The x64 ZIP and MSI ship the same AMD worker.
+    amd.require_tested()
     for target in ("x64", "arm64"):
         verify_draft(args.directory, args.version, target)

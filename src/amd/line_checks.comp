@@ -1,0 +1,73 @@
+#version 450
+// One workgroup per proposed stroke or panel gap. Verify every RGB
+// value in the requested regions. Only a single verdict per region
+// goes to host memory, even on a narrow PCIe link.
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Frame { uint bgra[]; };
+struct Box { int left, top, right, bottom; };
+struct Check { Box area, background; uint accepted; };
+layout(binding=1,std430) buffer Tests { Check test[]; };
+layout(push_constant) uniform Params { int width, height; uint strokes; } p;
+shared uint failed;
+
+uint pixel(int x, int y) { return bgra[y*p.width+x]&0xffffffu; }
+ivec3 rgb(uint c) { return ivec3(uvec3(c>>16,c>>8,c)&255u); }
+
+bool solid(Box b, uint color) {
+    int w = b.right-b.left;
+    for (int i=int(gl_LocalInvocationID.x); i<w*(b.bottom-b.top); i+=128)
+        if (pixel(b.left+i%w,b.top+i/w)!=color) return false;
+    return true;
+}
+
+bool stroke(Box a, Box b) {
+    uint ink = pixel(a.left,a.top), paper = pixel(b.left,b.top);
+    ivec3 delta = abs(rgb(ink)-rgb(paper));
+    return max(max(delta.r,delta.g),delta.b)>=40 && solid(a,ink) && solid(b,paper);
+}
+
+// Return the inset at a rounded corner. Require matching colors and
+// a single transition on the two sides of the gap.
+int inset(Box b, int y, uint wall, uint paper) {
+    int n = 0;
+    for (int i=1; i<=16; ++i) {
+        uint c = pixel(b.left-i,y);
+        if (c!=pixel(b.right+i-1,y)) return -1;
+        if (c==wall && n==i-1) ++n;
+        else if (c!=paper) return -1;
+    }
+    return n;
+}
+
+bool panels(Box b) {
+    int mid = (b.top+b.bottom)/2;
+    uint wall = pixel(b.left,mid), paper = pixel(b.left-1,mid);
+    ivec3 delta = abs(rgb(wall)-rgb(paper));
+    int contrast = max(max(delta.r,delta.g),delta.b);
+    if (contrast<4 || contrast>=40) return false;
+    for (int y=b.top-1+int(gl_LocalInvocationID.x); y<=b.bottom; y+=128) {
+        for (int x=b.left; x<b.right; ++x) if (pixel(x,y)!=wall) return false;
+        int n = inset(b,y,wall,paper);
+        if (n<0) return false;
+        if (y<b.top || y==b.bottom) {
+            if (n!=16) return false;
+        } else if (y<b.top+16 || y>=b.bottom-16) {
+            if (n==16 || ((y==b.top || y==b.bottom-1) && n==0)) return false;
+            if (n!=inset(b,b.top+b.bottom-1-y,wall,paper)) return false;
+            if (y<b.top+16 && n>inset(b,y-1,wall,paper)) return false;
+        } else if (n!=0) return false;
+    }
+    return true;
+}
+
+void main() {
+    uint k = gl_WorkGroupID.x;
+    if (gl_LocalInvocationID.x==0u) failed = 0u;
+    barrier();
+    bool ok;
+    if (k<p.strokes) ok = stroke(test[k].area,test[k].background);
+    else ok = panels(test[k].area);
+    if (!ok) atomicOr(failed,1u);
+    barrier();
+    if (gl_LocalInvocationID.x==0u) test[k].accepted = failed==0u ? 1u : 0u;
+}

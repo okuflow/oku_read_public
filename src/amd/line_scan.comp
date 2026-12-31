@@ -1,0 +1,133 @@
+#version 450
+// A group owns 128 columns and four rows. The horizontal halo keeps a
+// workgroup boundary from hiding a stroke. Only bounded strip geometry
+// and a quantized direction of contrast leave the GPU.
+layout(local_size_x=160) in;
+layout(binding=0,std430) readonly buffer Pixels { uint bgra[]; };
+layout(binding=1,std430) buffer Result {
+    uint count, edges, strong, paired;
+    uvec4 strips[];
+};
+layout(push_constant) uniform Params { int width, height; uint capacity; } p;
+
+shared int gradient[4*160];
+shared uint hits[128];
+shared uint unmatched[128];
+shared int direction[128];
+// At most 128*4 hits per field. Summing the three ten-bit fields
+// together avoids contended atomics at every edge of a dense page.
+shared uint counts;
+
+ivec3 rgb(uint v) { return ivec3(uvec3(v>>16,v>>8,v)&255u); }
+int packDelta(ivec3 a) { return (a.x+256)|((a.y+256)<<10)|((a.z+256)<<20); }
+ivec3 unpackDelta(int v) { return (ivec3(v,v>>10,v>>20)&1023)-256; }
+int dominant(ivec3 a) {
+    int c=abs(a.x)>abs(a.y)?a.x:a.y;
+    return abs(a.z)>abs(c)?a.z:c;
+}
+int size2(ivec3 a) { return a.x*a.x+a.y*a.y+a.z*a.z; }
+bool parallelAxis(ivec3 a,ivec3 b) {
+    float d=float(a.x*b.x+a.y*b.y+a.z*b.z);
+    // The run head and tail compare the same pair in opposite orders.
+    // Keep the roundoff symmetric at the collinearity threshold.
+    precise float norms=float(size2(a))*float(size2(b));
+    return d*d>=.99*norms;
+}
+bool opposite(int a,int b,int distance) {
+    return b!=0 && ((a^b)<0) && (distance<=8 || parallelAxis(unpackDelta(abs(a)),unpackDelta(abs(b))));
+}
+
+// Isolated edges include both thick strokes and long panel borders.
+// Keep their extents so the host can veto an uncovered short mark.
+void emitUnmatched(int col,int x0,int y0) {
+    uint bits=unmatched[col];
+    if(bits==0u) return;
+    for(int k=1;k<=4 && k<=col;++k) if(unmatched[col-k]!=0u) return;
+    int last=col;
+    for(int k=col+1;k<128 && k<=last+4;++k) {
+        if(unmatched[k]==0u) continue;
+        bits|=unmatched[k];
+        last=k;
+    }
+    uint idx=atomicAdd(count,1u);
+    if(idx<p.capacity)
+        strips[idx]=uvec4((x0+col)|((x0+last)<<16),
+                          (y0+findLSB(bits))|((y0+findMSB(bits)+1)<<16),0x80000000u,0u);
+}
+
+void main() {
+    int lane=int(gl_LocalInvocationID.x), col=lane-16;
+    int x0=int(gl_WorkGroupID.x)*128, y0=int(gl_WorkGroupID.y)*4;
+    int x=x0+col;
+    bool core=col>=0 && col<128;
+    if(lane==0) counts=0u;
+    uint n=0u,high=0u;
+    for(int k=0;k<4;++k) {
+        int y=y0+k;
+        ivec3 d=ivec3(0);
+        if(x>0 && x<p.width && y<p.height)
+            d=rgb(bgra[x+y*p.width])-rgb(bgra[x+y*p.width-1]);
+        int v=dominant(d);
+        // Retain faint edges too. A separate strength check on each
+        // joined line can reject an isolated low-contrast label.
+        gradient[lane+160*k]=abs(v)<2 ? 0 : (v>0 ? packDelta(d) : -packDelta(d));
+        if(abs(v)>=2) ++n;
+        if(abs(v)>=18) ++high;
+    }
+    barrier();
+    if(core) {
+        uint rows=0u, present=0u;
+        ivec3 best=ivec3(0);
+        for(int k=0;k<4;++k) {
+            int i=lane+160*k,a=gradient[i];
+            if(a==0) continue;
+            present|=1u<<k;
+            for(int off=1;off<=16;++off) {
+                if(!opposite(a,gradient[i-off],off) && !opposite(a,gradient[i+off],off)) continue;
+                rows|=1u<<k;
+                ivec3 d=unpackDelta(abs(a));
+                if(size2(d)>size2(best)) best=d;
+                break;
+            }
+        }
+        hits[col]=rows;
+        unmatched[col]=present & ~rows;
+        direction[col]=packDelta(best);
+        if(n!=0u) atomicAdd(counts,n|(high<<10)|(uint(bitCount(rows))<<20));
+    }
+    barrier();
+    if(lane==0 && counts!=0u) {
+        atomicAdd(edges,counts&1023u);
+        if((counts&0xffc00u)!=0u) atomicAdd(strong,(counts>>10)&1023u);
+        if((counts>>20)!=0u) atomicAdd(paired,counts>>20);
+    }
+    if(!core) return;
+    emitUnmatched(col,x0,y0);
+    uint bits=hits[col];
+    if(bits==0u) return;
+    ivec3 best=unpackDelta(direction[col]);
+    // Exactly the first lane of each connected run emits a record.
+    for(int gap=1;gap<=3 && gap<=col;++gap) {
+        int prev=col-gap;
+        if(hits[prev]==0u) continue;
+        if(gap==1 || parallelAxis(best,unpackDelta(direction[prev]))) return;
+        break;
+    }
+    int last=col;
+    for(int k=col+1;k<128 && k<=last+3;++k) {
+        if(hits[k]==0u) continue;
+        ivec3 d=unpackDelta(direction[k]);
+        if(k>last+1 && !parallelAxis(unpackDelta(direction[last]),d)) break;
+        if(size2(d)>size2(best)) best=d;
+        bits|=hits[k];
+        last=k;
+    }
+    // Keep counting past capacity so the host can reject a partial scan.
+    uint idx=atomicAdd(count,1u);
+    if(idx>=p.capacity) return;
+    int strength=abs(dominant(best));
+    ivec3 a=63+(best*63)/max(strength,1);
+    strips[idx]=uvec4(x|((x0+last)<<16),
+                      (y0+findLSB(bits))|((y0+findMSB(bits)+1)<<16),
+                      uint(a.x|(a.y<<8)|(a.z<<16))|(bits<<24),strength/4);
+}

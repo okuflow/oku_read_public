@@ -123,6 +123,7 @@ static_assert(oriented_fit_reason_count==7);
 struct SavedInkTile { OrientedInk frame;int left,top,width,height,columns,step,flags,display; };
 inline constexpr std::size_t fit_mask_pool_bytes=4u*1024*1024;
 struct OrientedFit { double u0{},u1{},v0{},v1{};int fitted{},propagationPasses{},propagationComplete{};OrientedFitReason reason{OrientedFitReason::InvalidInput};int inkArea{},inkEdges{},sampleStep{};LetterBands letters{};unsigned coreRgb{},rimRgb{};int maskOffset{-1}; };
+// A negative ID marks a space that the decoder added. See WordSpaces.
 struct Token { int id{},first{},last{};float confidence{}; };
 struct DetectionStatus { int eligible{},invalid_probability{},above_threshold{};float maximum{}; };
 struct Component {

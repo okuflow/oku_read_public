@@ -104,9 +104,11 @@ def scan(root: pathlib.Path) -> list[str]:
     return failures
 
 
-def _dump_imports(binary: pathlib.Path, dumpbin: str, readelf: str | None = None) -> tuple[pathlib.Path, int, str]:
+def _dump_imports(binary: pathlib.Path, dumpbin: str, readelf: str | None = None,
+                  llvm_readobj: str | None = None) -> tuple[pathlib.Path, int, str]:
     # Linux: dynamic symbols plus the dynamic section's NEEDED libraries.
-    command = ([readelf, "-W", "--dyn-syms", "--dynamic", str(binary)] if readelf
+    command = ([llvm_readobj, "--coff-imports", str(binary)] if llvm_readobj
+               else [readelf, "-W", "--dyn-syms", "--dynamic", str(binary)] if readelf
                else [dumpbin, "/nologo", "/imports", str(binary)])
     # NEEDED_RE matches readelf's English headings; a translated locale would
     # hide every dependency.
@@ -114,7 +116,8 @@ def _dump_imports(binary: pathlib.Path, dumpbin: str, readelf: str | None = None
     return binary, result.returncode, result.stdout
 
 
-def scan_binaries(paths: list[pathlib.Path], dumpbin: str, readelf: str | None = None) -> list[str]:
+def scan_binaries(paths: list[pathlib.Path], dumpbin: str, readelf: str | None = None,
+                  llvm_readobj: str | None = None) -> list[str]:
     # Both regular and delay imports appear in /imports. Follow every bundled
     # dependency reachable from the supplied shipping roots, once each. On
     # Linux, readelf's NEEDED entries name the libraries to follow.
@@ -129,16 +132,21 @@ def scan_binaries(paths: list[pathlib.Path], dumpbin: str, readelf: str | None =
     failures: list[str] = []
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(frontier)))) as pool:
         while frontier:
-            results = list(pool.map(lambda b: _dump_imports(b, dumpbin, readelf), frontier))
+            results = list(pool.map(lambda b: _dump_imports(b, dumpbin, readelf, llvm_readobj), frontier))
             frontier = []
             for binary, rc, stdout in results:
-                if rc:
+                if rc or (llvm_readobj and "Format: COFF-" not in stdout):
                     failures.append(f"Cannot inspect imports: {binary}")
                     continue
                 for reason in violations(stdout):
                     failures.append(f"{binary.name}: {reason}")
                 for name in dependency_re.findall(stdout):
                     candidate = binary.parent / name
+                    if llvm_readobj and os.name != "nt" and not candidate.is_file():
+                        # A Windows DLL import can have a different case on a
+                        # case-sensitive cross-build host.
+                        candidate = next((p for p in binary.parent.iterdir()
+                                          if p.name.casefold() == name.casefold()), candidate)
                     if candidate.is_file():
                         resolved = candidate.resolve()
                         if resolved not in seen:
@@ -156,11 +164,13 @@ def main() -> int:
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
     parser.add_argument("--binary", action="append", type=pathlib.Path, default=[])
     parser.add_argument("--dumpbin", default="dumpbin")
-    parser.add_argument("--readelf", help="inspect ELF binaries (Linux) with this readelf instead of dumpbin")
+    tools = parser.add_mutually_exclusive_group()
+    tools.add_argument("--readelf", help="inspect ELF binaries (Linux) with this readelf instead of dumpbin")
+    tools.add_argument("--llvm-readobj", help="inspect Windows PE imports when cross-compiling")
     args = parser.parse_args()
     failures = scan(args.root)
     if args.binary:
-        failures.extend(scan_binaries(args.binary, args.dumpbin, args.readelf))
+        failures.extend(scan_binaries(args.binary, args.dumpbin, args.readelf, args.llvm_readobj))
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1

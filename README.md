@@ -30,9 +30,9 @@ in Windows to check your system type.
 
 | Package | When to use it | Available OCR engines |
 | --- | --- | --- |
-| x64 MSI | Install or upgrade on an Intel or AMD PC. Recommended for NVIDIA RTX. | CUDA with TensorRT, DirectML, Vulkan, CPU |
+| x64 MSI | Install or upgrade on an Intel or AMD PC. Recommended for NVIDIA RTX. | CUDA with TensorRT, AMD HIP, DirectML, Vulkan, CPU |
 | ARM64 MSI | Install on Windows on Arm, including Snapdragon PCs. RTX Spark acceleration is experimental. | CUDA with TensorRT for RTX on RTX Spark, DirectML, CPU |
-| x64 portable ZIP | Run from an extracted folder on an Intel or AMD PC. | DirectML, Vulkan, CPU |
+| x64 portable ZIP | Run from an extracted folder on an Intel or AMD PC. | AMD HIP, DirectML, Vulkan, CPU |
 | ARM64 portable ZIP | Run from an extracted folder on Windows on Arm. | DirectML, CPU |
 
 For a ZIP, extract the entire archive into a new folder and start
@@ -74,6 +74,12 @@ retain their own license terms, which are included in the installation.
 - DirectML needs Direct3D 12, Shader Model 6 and FP16 support. Vulkan needs a
   compatible driver with support for sharing images with Direct3D 11.
 - CUDA with TensorRT needs a compatible NVIDIA RTX GPU and driver.
+- AMD HIP needs a Radeon RX 6000, RX 7000 or RX 9000 card, or Radeon graphics
+  of the same generations in a processor, and a current AMD driver. Leave the
+  OCR engine on **Automatic** to use it. Only the Radeon RX 6400 and RX 6500 XT
+  have been tested. On any other Radeon the engine first reads a test word and
+  OkuRead continues with DirectML if the result is wrong. To avoid AMD HIP,
+  select DirectML.
 - Hybrid laptop support remains experimental. The built-in panel can
   stay connected to Intel or AMD graphics. The CUDA engine asks Windows to deliver
   the screen image to the NVIDIA GPU for recognition. This still needs a

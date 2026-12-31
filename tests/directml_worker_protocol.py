@@ -1,12 +1,14 @@
 """Window-free generated D3D11 texture -> GPU OCR -> ORP3 -> real app decoder."""
 from __future__ import annotations
 
+from functools import partial
 import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def require(value: bool, reason: str) -> None:
@@ -19,7 +21,7 @@ def send(worker, kind: int, token=(0, 0), parameter=0) -> None:
     worker.stdin.flush()
 
 
-def receive(worker, kind: int, token=(0, 0)) -> bytes:
+def receive(worker, kind: int, token=(0, 0), *, strict_startup: bool = False) -> bytes:
     while True:
         header = worker.stdout.read(12)
         if not header and kind == 101 and worker.wait(5) == 78 and not os.getenv("OKUREAD_DIRECTML_REQUIRE_EXECUTION"):
@@ -30,10 +32,12 @@ def receive(worker, kind: int, token=(0, 0)) -> bytes:
         payload = worker.stdout.read(length)
         require(len(payload) == length and struct.unpack_from("<QQ", payload) == token, "Bad authority")
         if reply == 102:
+            require(not strict_startup or kind != 101, "Worker sent a status before READY")
             continue
         if reply == 104:
             message = payload[20:].decode("utf-8")
-            if message == "No compatible graphics device is available." and not os.getenv("OKUREAD_DIRECTML_REQUIRE_EXECUTION"):
+            if (not strict_startup and message == "No compatible graphics device is available."
+                    and not os.getenv("OKUREAD_DIRECTML_REQUIRE_EXECUTION")):
                 raise SystemExit(77)
             raise RuntimeError(message)
         require(reply == kind, f"Expected {kind}, received {reply}")
@@ -44,31 +48,38 @@ def check(exe: Path, decoder: Path, source: Path) -> None:
     # This development-only mode has a fixed synthetic two-monitor inventory.
     # No argument used in this test can enter the live worker path.
     cpu = exe.name == "oku_read_cpu_worker.exe"
+    amd = exe.name.lower() == "oku_read_amd_worker.exe"
     policy = (1536 << 8) | (3 if cpu else 1)
     worker = subprocess.Popen([exe, "--generated-bgra", source], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
+    # Only silent pre-READY unavailability can skip an AMD protocol test.
+    # A typed failure after readiness must fail even on an optional runner.
+    reply = partial(receive, worker, strict_startup=amd)
     try:
-        receive(worker, 101)
+        reply(101)
         send(worker, 4, parameter=policy)
+        start = time.perf_counter_ns()
         send(worker, 6)
-        receive(worker, 106)
+        reply(106)
+        preload_ms = (time.perf_counter_ns() - start) / 1_000_000
         # Both the pending and the in-flight paths must terminate the request.
         send(worker, 1, (70, 9), 3)
         send(worker, 2, (70, 9))
-        receive(worker, 105, (70, 9))
+        reply(105, (70, 9))
         send(worker, 4, (0, 2), policy)
-        retained = receive(worker, 108, (0, 2))
+        retained = reply(108, (0, 2))
         host_bytes, devices, memory_enabled = struct.unpack_from("<QII", retained, 16)
         if cpu:
             require(host_bytes and not devices and memory_enabled, "Expected CPU-only retention")
         else:
             require(devices == 1, "Cancellation evicted resident models")
+        first_document = None
         for serial in (1, 2):
             token = (71, serial)
             send(worker, 1, token, 3)
-            metrics = receive(worker, 107, token)
+            metrics = reply(107, token)
             monitors, detections, recognitions = struct.unpack_from("<III", metrics, 16 + 19 * 8)
-            result = receive(worker, 103, token)
+            result = reply(103, token)
             require(monitors == 2 and detections and recognitions, "Incomplete OCR processing")
             require(struct.unpack_from("<Iiiii", result, 16) == (2, -640, 0, 640, 192), "Lost desktop origin")
             decoded = subprocess.run([decoder, "--native-app-stdout"], input=result, stdout=subprocess.PIPE,
@@ -86,11 +97,23 @@ def check(exe: Path, decoder: Path, source: Path) -> None:
             text = decoded[48 + size:].decode("utf-16le")
             require(len(text) == count and words >= 8 and text.count("Open the calendar") == 2,
                     "Both screens must reach the Read document")
+            if amd and serial == 1:
+                # Expire the GPU timer while the worker is still alive.
+                # Acknowledgement precedes any attempt to reload the models.
+                first_document = text
+                send(worker, 4, (0, 3), (1536 << 8) | 2)
+                released = reply(108, (0, 3))
+                require(struct.unpack_from("<QII", released, 16) == (0, 0, 1),
+                        "AMD GPU model eviction not acknowledged")
+                send(worker, 4, parameter=policy)
+            elif amd:
+                require(first_document == text, "AMD document changed after driver revalidation")
         send(worker, 4, (0, 1), 1536 << 8)
-        state = receive(worker, 108, (0, 1))
+        state = reply(108, (0, 1))
         require(struct.unpack_from("<QII", state, 16) == (0, 0, 0), "Model release not acknowledged")
         send(worker, 5)
         require(worker.wait(10) == 0 and not worker.stdout.read(), "Unexpected terminal output")
+        print(f"Preloading two generated monitors took {preload_ms:.2f} ms from request to acknowledgement.")
         print("Two generated monitors, two snapshots, verified Read text and model release passed.")
     finally:
         if worker.poll() is None:

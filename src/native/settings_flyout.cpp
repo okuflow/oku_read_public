@@ -1,4 +1,5 @@
 #include "settings_flyout.hpp"
+#include "accelerator.hpp"
 #include "control_auto_hide.hpp"
 #include <UIAutomation.h>
 #include <algorithm>
@@ -317,16 +318,30 @@ void SettingsFlyout::ocr_engines(unsigned available_mask)
         input_.available_ocr_engines = sanitized;
         return;
     }
-    if (sanitized == input_.available_ocr_engines)
+    const bool choices_changed = sanitized != input_.available_ocr_engines;
+    if (!choices_changed && !prototype::accelerator::compiled.amd)
         return;
     input_.available_ocr_engines = sanitized;
     const auto previous_hint = ocr_engine_hint_ ? control_text(ocr_engine_hint_) : std::wstring{};
-    populate_ocr_engines();
+    if (choices_changed)
+        populate_ocr_engines();
+    else
+    {
+        // Worker restarts can leave both the choices and their status
+        // unchanged. Avoid resetting the radio buttons under keyboard focus.
+        const auto hint = engine_status_line();
+        if (!ocr_engine_hint_ || previous_hint == hint)
+            return;
+        SetWindowTextW(ocr_engine_hint_, hint.c_str());
+    }
     if (advanced_open_)
     {
         arrange();
         RedrawWindow(popup_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
-        if (ocr_engine_hint_ && control_text(ocr_engine_hint_) != previous_hint)
+        // Keep the hint current on model eviction without announcing the
+        // whole selected-engine description again when the worker stops.
+        if (ocr_engine_hint_ && (choices_changed || GetPropW(input_.owner, L"OkuRead.App.Accelerator")) &&
+            control_text(ocr_engine_hint_) != previous_hint)
             NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, ocr_engine_hint_, OBJID_CLIENT, CHILDID_SELF);
     }
 }
@@ -532,7 +547,7 @@ void SettingsFlyout::apply_shortcut(bool reset)
     shortcut_status(message, true);
 }
 
-void SettingsFlyout::populate_ocr_engines()
+void SettingsFlyout::populate_ocr_engines(bool include_active)
 {
     const unsigned mask = input_.available_ocr_engines | prototype::default_ocr_engines_mask;
     const auto saved = static_cast<unsigned>(input_.settings.ocr_engine);
@@ -557,15 +572,39 @@ void SettingsFlyout::populate_ocr_engines()
     }
     if (move_focus)
         SetFocus(engines_[selected]);
-    SetWindowTextW(ocr_engine_hint_, ocr_engine_line(input_.settings.ocr_engine, input_.available_ocr_engines).c_str());
+    SetWindowTextW(ocr_engine_hint_, engine_status_line(include_active).c_str());
+}
+
+std::wstring SettingsFlyout::engine_status_line(bool include_active) const
+{
+    auto hint = ocr_engine_line(input_.settings.ocr_engine, input_.available_ocr_engines);
+    if constexpr (prototype::accelerator::compiled.amd)
+    {
+        // Automatic has no separate AMD radio button. Name only a worker
+        // that reached readiness, including a fallback selected at startup.
+        if (!GetPropW(input_.owner, L"OkuRead.App.Private"))
+        {
+            const auto id = include_active ? reinterpret_cast<UINT_PTR>(GetPropW(input_.owner, L"OkuRead.App.Accelerator")) : 0;
+            if (id == static_cast<UINT_PTR>(prototype::accelerator::Backend::amd))
+                hint += L" AMD HIP is active.";
+            else if (id > 0 && id < prototype::ocr_engine_count)
+                hint += L" " + std::wstring(prototype::ocr_engine_labels[id]) + L" is active.";
+            else if (input_.settings.ocr_engine == prototype::OcrEngine::automatic)
+                hint += L" Automatic can use AMD HIP on compatible AMD GPUs.";
+        }
+    }
+    return hint;
 }
 
 void SettingsFlyout::ocr_engine_edited(unsigned index)
 {
     if (!advanced_open_ || index >= engines_.size() || !IsWindowEnabled(engines_[index]))
         return;
-    input_.settings.ocr_engine = static_cast<prototype::OcrEngine>(index);
-    populate_ocr_engines();
+    const auto next = static_cast<prototype::OcrEngine>(index);
+    const bool changed = input_.settings.ocr_engine != next;
+    input_.settings.ocr_engine = next;
+    // The broker may still be stopping the previously selected worker.
+    populate_ocr_engines(!changed);
     selection_changed();
     ensure_visible(engines_[index], ocr_engine_hint_);
     NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, ocr_engine_hint_, OBJID_CLIENT, CHILDID_SELF);

@@ -749,7 +749,7 @@ void test_batches(const Context& ctx, const OcrKernels& kernels, const char* tag
     // Logits of any sign give the probabilities that a softmax would.
     std::vector<float> logits(3 * classes);
     for (std::size_t i = 0; i < logits.size(); ++i) logits[i] = -9.0f + static_cast<float>(i * 37 % 101) * 0.05f;
-    logits[5] = logits[9] = -0.5f;                 // all negative, with a tie
+    logits[5] = logits[9] = logits[5 + 128] = -0.5f; // ties within and across lanes
     logits[classes + 7] = 12.0f;
     logits[2 * classes + 3] = std::numeric_limits<float>::quiet_NaN();
     Buffer logit_buf = ctx.create_storage_buffer(logits.size() * sizeof(float));

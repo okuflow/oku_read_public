@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import zipfile
 
-from build_msi import (COMMON_PROGRAMS, CPU_WORKER, CRT, DIRECTML_WORKER, OFFLINE_NOTICE, ONNX_ASSETS,
+from build_msi import (amd, COMMON_PROGRAMS, CPU_WORKER, CRT, DIRECTML_WORKER, OFFLINE_NOTICE, ONNX_ASSETS,
                        PRODUCT_LINKS, Payload, VULKAN_WORKER, check_layout, digest,
                        local_output, ncnn_assets)
 
@@ -17,7 +17,8 @@ def portable_files(arch):
              "licenses/Medium-model-LICENSE.txt", "licenses/NOTICE.txt", "README.txt",
              *ONNX_ASSETS}
     if arch == "x64":
-        files.update((VULKAN_WORKER, "vcomp140.dll", "licenses/ncnn-LICENSE.txt", *ncnn_assets()))
+        files.update((VULKAN_WORKER, "vcomp140.dll", "licenses/ncnn-LICENSE.txt", *ncnn_assets(),
+                      amd.WORKER, *amd.amd_assets()))
     else:
         files.remove("vcruntime140_1.dll")
     return files
@@ -32,15 +33,16 @@ def write_guide(payload, arch):
         + "Microsoft Visual C++ runtime terms are included separately.\n",
         encoding="utf-8", newline="\r\n")
     payload.record("licenses/NOTICE.txt")
-    vulkan = ("Vulkan requires a compatible graphics driver that provides vulkan-1.dll.\n"
-              if arch == "x64" else "")
+    drivers = ("AMD HIP requires a Radeon RX 6000 or newer and a current AMD graphics driver.\n"
+               "Vulkan requires a compatible graphics driver that provides vulkan-1.dll.\n"
+               if arch == "x64" else "")
     (payload.root / "README.txt").write_text(
         f"OkuRead for Windows {arch}\n\n"
         "Extract the whole archive to a new folder. Keep all files together.\n"
         "Quit any running copy of OkuRead from the notification area, then open oku_read.exe.\n"
         "The default shortcut Ctrl+Alt+G opens or closes the reading overlay.\n"
         "Models are included. No model downloads or installer are needed.\n"
-        + offline + vulkan +
+        + offline + drivers +
         "\nSettings are stored in your Windows user profile and can be shared with an installed copy.\n"
         "Before moving or removing the folder, turn off Start with Windows if enabled and quit OkuRead.\n"
         "For updates, extract a fresh folder instead of overwriting existing files.\n"
@@ -90,6 +92,8 @@ def main():
         parser.error("--openmp only applies to x64.")
     cache = (args.build / "CMakeCache.txt").read_text(encoding="utf-8")
     check_layout(cache, args.version, portable=True, arch=args.arch)
+    if args.arch == "x64":
+        amd.require_tested()
     out = local_output(args.output)
     out.mkdir(parents=True, exist_ok=False)
     payload = Payload(out)
@@ -102,7 +106,7 @@ def main():
     sha = digest(path)
     manifest = dict(schema=1, version=args.version, arch=args.arch, installed_layout=True,
                     runtime_offline=True, bundled_model_weights=True, bundled_device_plans=False,
-                    cpu=True, directml=True, vulkan=args.arch == "x64", cuda=False,
+                    cpu=True, directml=True, vulkan=args.arch == "x64", amd=args.arch == "x64", cuda=False,
                     payload=payload.files, imports=audit, zip=path.name, zip_sha256=sha, zip_bytes=path.stat().st_size)
     report = out / "portable-manifest.json"
     report.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")

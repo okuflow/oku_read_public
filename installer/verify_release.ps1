@@ -49,8 +49,8 @@ if ($arm.msi_sha256 -ne $armHash -or $arm.msi_bytes -ne $armMsi.Length -or
     throw 'ARM64 MSI differs from the verified package.'
 }
 & (Join-Path $PSScriptRoot 'verify_msi.ps1') -Msi $armMsi.FullName -Version $version -Arch arm64 -Report (Join-Path $folder 'arm64-msi-structure-result.json') -ExpectedDirectML $true
-if ($package.directml -ne $true -or $package.cpu -ne $true -or $package.vulkan -ne $true) {
-    throw 'Publication requires the hybrid MSI with all four workers.'
+if ($package.directml -ne $true -or $package.cpu -ne $true -or $package.vulkan -ne $true -or $package.amd -ne $true) {
+    throw 'Publication requires the hybrid MSI with all five workers.'
 }
 & python -B (Join-Path $PSScriptRoot 'verify_portable.py') --directory $folder --version $version
 if ($LASTEXITCODE) { throw 'Portable release verification failed.' }

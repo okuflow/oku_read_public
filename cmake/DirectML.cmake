@@ -14,15 +14,18 @@ set(OKUREAD_DIRECTML_MODELS "${OKUREAD_WORK_DIR}/models" CACHE PATH "Offline Dir
 if(NOT EXISTS "${OKUREAD_DIRECTML_SDK}/include/onnxruntime_cxx_api.h")
   message(FATAL_ERROR "Prepare the SDK with tools/directml/prepare.py or set OKUREAD_DIRECTML_SDK")
 endif()
-add_library(oku_read_directml STATIC
-  src/directml/context.cpp src/directml/engine.cpp src/directml/win_capture.cpp
-  src/gpu/dictionary.cpp src/gpu/ocr_kernels.cpp src/gpu/ocr_tokens.cpp src/gpu/ocr_pipeline.cpp)
-target_compile_definitions(oku_read_directml PUBLIC OKUREAD_USE_DIRECTML=1)
-target_include_directories(oku_read_directml PUBLIC src/directml src/gpu)
-target_include_directories(oku_read_directml SYSTEM PRIVATE "${OKUREAD_DIRECTML_SDK}/include")
-target_link_libraries(oku_read_directml PUBLIC oku_read_core oku_read_native_decoder
-  d3d11 d3d12 dxgi windowsapp "${OKUREAD_DIRECTML_SDK}/onnxruntime.lib" "${OKUREAD_DIRECTML_SDK}/DirectML.lib")
-okuread_directml_shaders(oku_read_directml)
+function(okuread_d3d12_ocr target)
+  target_sources(${target} PRIVATE src/directml/context.cpp src/directml/engine.cpp
+    src/gpu/dictionary.cpp src/gpu/ocr_kernels.cpp src/gpu/ocr_tokens.cpp src/gpu/ocr_pipeline.cpp)
+  target_compile_definitions(${target} PUBLIC OKUREAD_USE_DIRECTML=1 OKUREAD_USE_D3D12=1)
+  target_include_directories(${target} PUBLIC src/directml src/gpu)
+  target_include_directories(${target} SYSTEM PRIVATE "${OKUREAD_DIRECTML_SDK}/include")
+  target_link_libraries(${target} PUBLIC oku_read_core oku_read_native_decoder
+    d3d11 d3d12 dxgi windowsapp "${OKUREAD_DIRECTML_SDK}/onnxruntime.lib" "${OKUREAD_DIRECTML_SDK}/DirectML.lib")
+  okuread_directml_shaders(${target})
+endfunction()
+add_library(oku_read_directml STATIC src/directml/win_capture.cpp)
+okuread_d3d12_ocr(oku_read_directml)
 add_executable(oku_read_directml_worker tools/directml/worker_main.cpp tools/prototype/runtime.manifest)
 okuread_app_resources(oku_read_directml_worker)
 target_link_libraries(oku_read_directml_worker PRIVATE oku_read_directml oku_read_monitors)
@@ -51,6 +54,20 @@ foreach(_backend directml cpu)
   target_link_libraries(oku_read_${_backend}_accuracy PRIVATE ${_library})
   add_dependencies(oku_read_${_backend}_accuracy oku_read_directml_models)
 endforeach()
+# A cached benchmark SDK must never enable CGC in an MSI or portable build.
+# In a developer build only the explicit benchmark target compiles it.
+set(OKUREAD_WINML_CGC_SDK "" CACHE PATH "Optional Windows ML 2.9 experimental benchmark SDK")
+if(OKUREAD_WINML_CGC_SDK AND _dml_arch STREQUAL "x64"
+    AND NOT OKUREAD_INSTALLED_LAYOUT AND NOT OKUREAD_BUILD_INSTALLER)
+  add_executable(oku_read_winml_cgc_accuracy EXCLUDE_FROM_ALL
+    tools/bench/portable_accuracy_main.cpp tools/bench/winml_cgc_engine.cpp)
+  okuread_d3d12_ocr(oku_read_winml_cgc_accuracy)
+  target_compile_definitions(oku_read_winml_cgc_accuracy PRIVATE OKUREAD_BENCH_WINML_CGC=1)
+  target_include_directories(oku_read_winml_cgc_accuracy PRIVATE src/native tools/bench)
+  target_include_directories(oku_read_winml_cgc_accuracy SYSTEM PRIVATE "${OKUREAD_WINML_CGC_SDK}/include")
+  target_link_libraries(oku_read_winml_cgc_accuracy PRIVATE "${OKUREAD_WINML_CGC_SDK}/lib/native/x64/WinMLRuntimeCore.lib")
+  add_dependencies(oku_read_winml_cgc_accuracy oku_read_directml_accuracy)
+endif()
 add_executable(oku_read_cpu_worker tools/directml/worker_main.cpp src/cpu/capture.cpp tools/prototype/runtime.manifest)
 okuread_app_resources(oku_read_cpu_worker)
 target_link_libraries(oku_read_cpu_worker PRIVATE oku_read_cpu_ocr oku_read_monitors d3d11 windowsapp)

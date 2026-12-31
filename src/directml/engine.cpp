@@ -292,6 +292,8 @@ Engine::Engine(ID3D12Device* device, ID3D12CommandQueue* queue, const std::files
 
 Engine::~Engine() = default;
 
+bool Engine::has_graphs() const noexcept { return !impl_->graphs.empty(); }
+
 void Engine::prepare(int batch, int height, int width) {
     auto& impl = *impl_;
     const auto side = [](int value) { return value >= 32 && value <= 960 && value % 32 == 0; };

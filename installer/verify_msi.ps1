@@ -91,7 +91,7 @@ Check ($assets.Count -eq 0) ('Missing assets '+($assets.Keys -join ', '))
 $fileVersions=@(Read-Rows 'SELECT `FileName`,`Version` FROM `File`' 2)
 $programs=@('oku_read.exe','oku_read_worker.exe','oku_read_document.exe','oku_read_snapshot_decoder.exe','oku_read_setup_gpu.exe')
 if ($hybrid) { $programs+='oku_read_directml_worker.exe','oku_read_cpu_worker.exe' }
-if ($hybrid -and $Arch -eq 'x64') { $programs+='oku_read_vulkan_worker.exe' }
+if ($hybrid -and $Arch -eq 'x64') { $programs+='oku_read_vulkan_worker.exe','oku_read_amd_worker.exe' }
 foreach($name in $programs){
     $match=@($fileVersions | Where-Object {$_[0] -match ('(^|\|)'+[regex]::Escape($name)+'$')})
     Check ($match.Count -eq 1 -and $match[0][1] -eq ($Version+'.0')) ('Binary version differs from the release, so upgrades would keep the old file: '+$name)

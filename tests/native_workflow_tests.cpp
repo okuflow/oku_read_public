@@ -1110,29 +1110,101 @@ void hybrid_capture_metrics()
     CHECK(invalid(m.encode_for(token)));
 }
 
+void worker_selection_before_readiness()
+{
+    using namespace accelerator;
+    using Order = std::vector<const Worker *>;
+    const auto order = [](Build build, unsigned preferred = 0, bool fixture = false) {
+        Order result;
+        for (const auto *worker : candidates(build, fixture, preferred))
+            if (worker)
+                result.push_back(worker);
+        return result;
+    };
+    constexpr Build original{true, true, true, true};
+    constexpr Build all{true, true, true, true, true};
+    constexpr Build amd_only{false, false, false, false, true};
+    const auto d3d_only=[](std::wstring_view file){return file==L"d3d12.dll";};
+    CHECK(drivers_present(portable,d3d_only));
+    CHECK(!drivers_present(tensor,d3d_only) && !drivers_present(vk,d3d_only));
+    CHECK(drivers_present(host,[](std::wstring_view){return false;}));
+    CHECK((order({true, true}) == Order{&tensor, &portable}));
+    CHECK(order({true, false}) == Order{&tensor});
+    CHECK(order({false, true}) == Order{&portable});
+    CHECK((order(original) == Order{&tensor, &portable, &vk, &host}));
+    CHECK((order(original, 4) == Order{&host, &tensor, &portable, &vk}));
+    CHECK((order({false, true, false, true}, 3) == Order{&portable, &host}));
+    if constexpr (compiled.amd) {
+        CHECK(!drivers_present(hip,d3d_only));
+        for(const auto runtime:{L"amdhip64_6.dll",L"amdhip64_7.dll"}){
+            CHECK(!drivers_present(hip,[&](std::wstring_view file){return file==runtime;}));
+            CHECK(drivers_present(hip,[&](std::wstring_view file){return d3d_only(file) || file==runtime;}));
+        }
+        CHECK((order(all) == Order{&tensor, &hip, &portable, &vk, &host}));
+        CHECK((order({false, true, false, true, true}) == Order{&hip, &portable, &host}));
+        CHECK((order(all, 2) == Order{&portable, &tensor, &hip, &vk, &host}));
+        CHECK((order(all, 3) == Order{&vk, &tensor, &hip, &portable, &host}));
+        CHECK((order(all, 4) == Order{&host, &tensor, &hip, &portable, &vk}));
+        CHECK(order(amd_only) == Order{&hip});
+    } else {
+        CHECK(order(all) == order(original));
+        CHECK(order(amd_only).empty());
+        CHECK(diagnostic(Backend::amd).empty());
+    }
+    CHECK(candidates(all, false, 77) == priority);
+    CHECK(order(all, 4, true) == Order{&tensor});
+    CHECK(order(amd_only, 0, true) == Order{&tensor});
+    CHECK(hip.executable == L"oku_read_amd_worker.exe" && !hip.wake_hints);
+    CHECK(!hip.selectable() && order(all, static_cast<unsigned>(hip.backend)) == order(all));
+    CHECK((mask(hip.backend) & all_ocr_engines_mask) == 0);
+    CHECK(engine_availability(mask(hip.backend)) == default_ocr_engines_mask);
+    CHECK(static_cast<unsigned>(tensor.backend) == static_cast<unsigned>(OcrEngine::cuda));
+    CHECK(static_cast<unsigned>(portable.backend) == static_cast<unsigned>(OcrEngine::directml));
+    CHECK(static_cast<unsigned>(vk.backend) == static_cast<unsigned>(OcrEngine::vulkan));
+    CHECK(static_cast<unsigned>(host.backend) == static_cast<unsigned>(OcrEngine::cpu));
+    CHECK(unavailable_failure(amd_only) == WorkflowFailure::monitor_gpu);
+    CHECK(unavailable_failure({true, true}) == WorkflowFailure::monitor_gpu);
+    CHECK(unavailable_failure({false, true}) == WorkflowFailure::monitor_gpu);
+    CHECK(unavailable_failure({true, false}) == WorkflowFailure::nvidia_gpu);
+    CHECK(declined(hip, 78) && !declined(hip, 77) && !declined(hip, 1));
+    AmdAvailability device;
+    CHECK(device.eligible(0));
+    device.decline_epoch=2;
+    CHECK(!device.eligible(2) && device.eligible(3));
+    for (auto error : {WorkflowFailure::monitor_gpu, WorkflowFailure::ocr_worker}) {
+        device={};
+        device.read_outcome(error);
+        CHECK(device.eligible(0));
+        device.read_outcome({});
+        device.read_outcome(error);
+        CHECK(device.eligible(0));
+        for (auto other : {WorkflowFailure::files, WorkflowFailure::gpu_memory,
+                           WorkflowFailure::incomplete_capture, WorkflowFailure::display_changed}) {
+            device.read_outcome(other);
+            device.read_outcome(other);
+            device.read_outcome(error);
+            CHECK(device.eligible(0));
+        }
+        device.read_outcome(error);
+        CHECK(!device.eligible(0) && !device.eligible(1));
+    }
+    for (auto error : {WorkflowFailure::timed_out, WorkflowFailure::gpu_fault}) {
+        device={};
+        device.read_outcome(error);
+        CHECK(!device.eligible(1));
+    }
+    for (auto code : {worker_exit_dll_not_found, worker_exit_entry_point_not_found}) {
+        CHECK(!declined(hip, code));
+        CHECK(exit_failure(hip, code) == WorkflowFailure::files);
+    }
+}
+
 // A failed read names its cause and what will help, the same way everywhere
 // (Opus, UI round 5). The worker's own messages and exit codes name the cause.
 void read_failures_name_the_cause()
 {
     namespace m = worker_message;
     using namespace accelerator;
-    const auto hybrid = candidates({true, true}, false);
-    CHECK(unavailable_failure({true, true}) == WorkflowFailure::monitor_gpu);
-    CHECK(unavailable_failure({false, true}) == WorkflowFailure::monitor_gpu);
-    CHECK(unavailable_failure({true, false}) == WorkflowFailure::nvidia_gpu);
-    CHECK(hybrid[0] == &tensor && hybrid[1] == &portable);
-    CHECK(candidates({true, false}, false)[1] == nullptr);
-    CHECK(candidates({false, true}, false)[0] == nullptr);
-    CHECK(candidates({false, true}, false)[1] == &portable);
-    CHECK(candidates({true, true}, true)[1] == nullptr);
-    constexpr Build all{true,true,true,true};
-    CHECK(candidates(all,false)[2]==&vk && candidates(all,false)[3]==&host);
-    const auto prefer_cpu=candidates(all,false,4);
-    CHECK(prefer_cpu[0]==&host && prefer_cpu[1]==&tensor && prefer_cpu[2]==&portable && prefer_cpu[3]==&vk);
-    CHECK(candidates(all,false,3)[0]==&vk && candidates(all,false,3)[1]==&tensor);
-    CHECK(candidates(all,false,77)==priority);
-    CHECK(candidates(all,true,4)[0]==&tensor && !candidates(all,true,4)[3]);
-    CHECK(!candidates({false,true,false,true},false,3)[0]);
     CHECK(unsupported_cuda(m::no_nvidia_gpu) && unsupported_cuda(m::monitor_interop));
     CHECK(!unsupported_cuda(m::model_changed) && !unsupported_cuda(m::displays_changed));
     CHECK(declined(tensor,unavailable) && declined(portable,unavailable));
@@ -1461,6 +1533,7 @@ int main()
     status_never_contains_recognized_text();
     hybrid_capture_routes();
     hybrid_capture_metrics();
+    worker_selection_before_readiness();
     read_failures_name_the_cause();
     WalkState initial_state;
     walk(initial_state, 4);

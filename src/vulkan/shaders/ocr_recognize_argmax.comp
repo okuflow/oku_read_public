@@ -35,13 +35,10 @@ shared uint s_bits[128];
 shared uint s_idx[128];
 shared float s_sum[128];
 
-// Order floats as unsigned integers. Probabilities keep their bits, so that
-// any negative or non-finite one sorts above the largest valid one. Logits
-// may be negative. A non-finite one sorts above all of them.
-uint order_key(float value) {
-    if (value == 0.0) return p.logits != 0 ? 0x80000000u : 0u;
+// Logits may be negative. A non-finite one sorts above all finite values.
+uint logit_key(float value) {
+    if (value == 0.0) return 0x80000000u;
     uint bits = floatBitsToUint(value);
-    if (p.logits == 0) return bits;
     if ((bits & 0x7f800000u) == 0x7f800000u) return 0xffffffffu;
     return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
 }
@@ -54,13 +51,27 @@ void main() {
     uint base = sample_idx * uint(p.sample_stride) + step * uint(p.classes);
 
     uint best_bits = 0u;
-    uint best_idx = 0xffffffffu;
-    for (uint c = lid; c < uint(p.classes); c += gl_WorkGroupSize.x) {
-        float value = probs[base + c];
-        uint key = order_key(value);
-        if (key > best_bits || (key == best_bits && c < best_idx)) {
-            best_bits = key;
-            best_idx = c;
+    // A lane visits increasing class indices, so ties keep its first
+    // winner. Compare indices only when merging winners across lanes.
+    uint best_idx = lid;
+    if (p.logits == 0) {
+        // Keep the logit conversion out of the probability scan. Treat both
+        // zeros alike. Negative and non-finite values sort above 1.
+        for (uint c = lid; c < uint(p.classes); c += gl_WorkGroupSize.x) {
+            float value = probs[base + c];
+            uint key = value == 0.0 ? 0u : floatBitsToUint(value);
+            if (key > best_bits) {
+                best_bits = key;
+                best_idx = c;
+            }
+        }
+    } else {
+        for (uint c = lid; c < uint(p.classes); c += gl_WorkGroupSize.x) {
+            uint key = logit_key(probs[base + c]);
+            if (key > best_bits) {
+                best_bits = key;
+                best_idx = c;
+            }
         }
     }
 
@@ -102,7 +113,7 @@ void main() {
     }
 
     if (lid == 0u) {
-        uint winner = (s_idx[0] == 0xffffffffu) ? 0u : s_idx[0];
+        uint winner = s_idx[0];
         uint max_ok = floatBitsToUint(1.0001);
         ids[t] = int(winner);
         space_scores[t] = probs[base + uint(p.classes) - 1u];

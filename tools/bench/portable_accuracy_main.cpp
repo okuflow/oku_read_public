@@ -1,12 +1,15 @@
-// Read document accuracy and timing of the portable pipeline (DirectML, Vulkan
-// or CPU build). Speaks the ORA1/ORS2 protocol of ocr_accuracy_main.cpp, so
+// Read document accuracy and timing of the portable pipeline (DirectML, AMD
+// HIP, Vulkan or CPU). Speaks the ORA1/ORS2 protocol of ocr_accuracy_main.cpp, so
 // the same images, scoring and paired drivers serve every backend. Pixels
 // arrive on a pipe. Nothing is captured, shown or written to disk.
 #include "accuracy_pipe.hpp"
 #include "ocr_pipeline.hpp"
-#if defined(OKUREAD_USE_CPU)
+#ifdef OKUREAD_BENCH_GPU_METRICS
+#include "d3d12_metrics.hpp"
+#endif
+#if defined(OKUREAD_USE_CPU) || defined(OKUREAD_USE_AMD)
 #include "../../src/cpu/model_pins.hpp"
-#elif defined(OKUREAD_USE_DIRECTML)
+#elif defined(OKUREAD_USE_D3D12)
 #include "../../src/directml/model_pins.hpp"
 #else
 #include "../../src/vulkan/model_pins.hpp"
@@ -16,7 +19,9 @@
 #include "worker_snapshot_wire.hpp"
 #include <okuread/ocr/install_paths.hpp>
 #include <algorithm>
+#include <bit>
 #include <cstdio>
+#include <format>
 #include <string>
 
 namespace okuread::bench
@@ -35,29 +40,41 @@ gpu_ocr::OcrPipelineConfig configuration(Identities &models)
     const auto root = installation::module_directory() / "models";
     gpu_ocr::OcrPipelineConfig config;
     models.fill(std::string(64, '0'));
-#ifdef OKUREAD_USE_ORT
+#ifdef OKUREAD_BATCHED_INFERENCE
 #ifdef OKUREAD_USE_CPU
     using namespace okuread::cpu;
     config.detector = root / "det/medium/inference.onnx";
     config.recognizer = root / "rec/medium/inference.onnx";
     config.small_recognizer = root / "rec/small/inference.onnx";
     config.tiny_detector = root / "det/tiny/inference.onnx";
+#elif defined(OKUREAD_USE_AMD)
+    using namespace okuread::cpu;
+    config.detector = root / "amd/det.bin";
+    config.recognizer = root / "amd/rec.bin";
+    config.small_recognizer = root / "amd/rec_small.bin";
+    config.tiny_detector = root / "amd/det_tiny.bin";
 #else
     using namespace okuread::directml;
     config.detector = root / "directml/det.onnx";
     config.recognizer = root / "directml/rec.onnx";
     config.small_recognizer = root / "directml/rec-small.onnx";
     config.tiny_detector = root / "directml/det-tiny.onnx";
+#endif
+#ifdef OKUREAD_USE_D3D12
     // The setting that the app sends to its worker, to measure small budgets.
     if (char mib[8]{}; GetEnvironmentVariableA("OKUREAD_BENCH_BUDGET_MIB", mib, sizeof(mib)))
         config.budget_mib = std::stoul(mib);
 #endif
     models[0] = kDetectorPin;
     models[1] = kRecognizerPin;
+    models[2] = kTinyDetectorPin;
+    models[3] = kSmallRecognizerPin;
 #else
     load_ncnn_manifest(root / "ncnn/manifest.json", "det/medium", "rec/medium", config, vulkan::kManifestSha256, "rec/small", "det/tiny");
     models[0] = config.det_bin_sha256;
     models[1] = config.rec_bin_sha256;
+    models[2] = config.tiny_detector.bin_sha256;
+    models[3] = config.small_recognizer.bin_sha256;
 #endif
     config.dictionary = root / "rec/medium/dictionary.bin";
     return config;
@@ -66,7 +83,7 @@ gpu_ocr::OcrPipelineConfig configuration(Identities &models)
 // What the worker does after a read. False means it would unload the models.
 bool retain([[maybe_unused]] OcrPipeline &pipeline)
 {
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_D3D12
     return pipeline.trim_to_budget();
 #else
     return true;
@@ -110,6 +127,29 @@ int run(int argc, char **argv)
         Identities models;
         OcrPipeline pipeline(configuration(models));
         const auto setup_ns = elapsed_ns(start);
+#ifndef OKUREAD_USE_CPU
+        // Compare the actual inference devices, including on hybrid PCs. The
+        // adapter LUID distinguishes two cards of the same make and model.
+        const auto &gpu = pipeline.context().device_info();
+#ifdef OKUREAD_USE_D3D12
+        const auto luid = gpu.adapter_luid;
+#else
+        const auto luid = std::bit_cast<LUID>(gpu.adapter_luid);
+#endif
+#ifdef OKUREAD_USE_AMD
+        pipeline.measure_hip();
+        const auto &hip = pipeline.hip_session().runtime.info();
+        std::string name = gpu.name;
+        for (char &c : name) if (c == '"' || c == '\\' || static_cast<unsigned char>(c) < 32) c = ' ';
+        std::fprintf(stderr, "{\"backend\":\"hip\",\"arch\":\"%s\",\"device\":\"%s\",\"fallback\":false,"
+                     "\"hip_runtime\":%d,\"driver\":%d,\"adapter_luid\":[%lu,%ld],\"vendor_id\":%u,\"device_id\":%u}\n",
+                     hip.architecture.c_str(), name.c_str(), hip.runtime_version, hip.driver_version,
+                     luid.LowPart, luid.HighPart, gpu.vendor_id, gpu.device_id);
+#else
+        std::fprintf(stderr, "{\"adapter_luid\":[%lu,%ld],\"vendor_id\":%u,\"device_id\":%u}\n",
+                     luid.LowPart, luid.HighPart, gpu.vendor_id, gpu.device_id);
+#endif
+#endif
         const std::array<Size, 2> header{0x3253524f, count}; // ORS2
         write_pipe(header.data(), sizeof(header));
         for (const auto &sha : models) write_pipe(sha.data(), 64);
@@ -120,7 +160,7 @@ int run(int argc, char **argv)
 
         std::uint64_t remaining = 128ULL << 20;
         std::vector<Latency> samples;
-        std::array<std::array<std::uint64_t, 2>, 4> inputs{}; // tiles and crops per model, in header order
+        std::array<std::array<std::uint64_t, 2>, 4> inputs{}; // tiles and recognizer rows, in header order
         for (Size i = 0; i < count; ++i)
         {
             stage = 20 + i;
@@ -128,7 +168,7 @@ int run(int argc, char **argv)
             const int width = static_cast<int>(image.width), height = static_cast<int>(image.height);
             const auto pixels = pipeline.context().create_storage_buffer(image.pixels.size());
             pixels.upload(image.pixels.data(), image.pixels.size());
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_D3D12
             pipeline.context().wait_idle(); // the upload is not part of a read
 #endif
             // The first read compiles graphs for new shapes. Its document is
@@ -136,10 +176,17 @@ int run(int argc, char **argv)
             Reading first;
             Latency cold{};
             OcrPageResult page;
+            std::array<int, 4> per_model{};
             Size different{};
             bool retained = true;
+#ifdef OKUREAD_BENCH_GPU_METRICS
+            AdapterMetrics metrics(luid);
+#endif
             for (Size read = 0; read <= repeats; ++read)
             {
+#ifdef OKUREAD_BENCH_GPU_METRICS
+                if (read == 1) metrics.begin_warm();
+#endif
                 auto &sample = read ? samples.emplace_back() : cold;
                 const auto begin = Clock::now();
                 page = pipeline.analyze_buffer(pixels, width, height);
@@ -147,26 +194,46 @@ int run(int argc, char **argv)
                 auto reading = read_document(page, width, height, i);
                 retained = retain(pipeline) && retained;
                 sample[1] = elapsed_ns(begin);
-                inputs[0][0] += page.detector_calls;
-                inputs[1][0] += page.recognizer_calls;
+                int medium = page.detector_calls;
+#ifdef OKUREAD_USE_AMD
+                medium -= page.tiny_tiles; // Only HIP includes proposals in worker telemetry.
+#endif
+                per_model = {medium, page.recognizer_calls - page.small_rows,
+                             page.tiny_tiles, page.small_rows};
+                for (std::size_t m = 0; m < per_model.size(); ++m) inputs[m][0] += per_model[m];
                 if (!read) first = std::move(reading);
                 else different += reading.document != first.document;
             }
+            std::string extra;
+#ifdef OKUREAD_BENCH_GPU_METRICS
+            extra = metrics.finish();
+#endif
+            extra += std::format(",\"model_inputs\":[{},{},{},{}]",
+                                 per_model[0], per_model[1], per_model[2], per_model[3]);
+#ifdef OKUREAD_USE_AMD
+            extra += std::format(",\"hip_kernels\":{},\"gpu_ms\":{:.3f}",
+                                 pipeline.hip_session().program.launches, pipeline.hip_session().gpu_ms);
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+            extra += std::format(",\"layout\":\"{}\",\"uniform_tiles_skipped\":{}",
+                                 amd::layout::route_name(page.layout),page.uniform_tiles_skipped);
+#endif
+#endif
             const std::array<Size, 7> record{i, first.recognized, first.uncertain, first.words, first.lines,
                                              first.curved, static_cast<Size>(first.document.size())};
             write_pipe(record.data(), sizeof(record));
             write_pipe(first.document.data(), record.back() * 2);
             const auto &t = page.timing;
             std::uint64_t resident{};
-#ifdef OKUREAD_USE_DIRECTML
+#ifdef OKUREAD_USE_D3D12
             resident = pipeline.context().resident_bytes() >> 20;
 #endif
             std::fprintf(stderr, "{\"page\":%u,\"width\":%d,\"height\":%d,\"cold_ms\":%.2f,\"tiles\":%d,\"crops\":%d,"
                 "\"tile_batches\":%d,\"crop_batches\":%d,\"last_ms\":[%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f],"
-                "\"resident_mib\":%llu,\"retained\":%s,\"different_repeats\":%u}\n",
-                i, width, height, ms(cold[0]), page.detector_calls, page.recognizer_calls, page.detector_batches,
+                "\"resident_mib\":%llu,\"retained\":%s,\"different_repeats\":%u,\"cold_document_ms\":%.2f%s}\n",
+                i, width, height, ms(cold[0]), per_model[0]+per_model[2], page.recognizer_calls, page.detector_batches,
                 page.recognizer_batches, t.det_pre_ms, t.det_infer_ms, t.det_post_ms, t.rec_pre_ms, t.rec_infer_ms,
-                t.rec_post_ms, t.total_ms, static_cast<unsigned long long>(resident), retained ? "true" : "false", different);
+                t.rec_post_ms, t.total_ms, static_cast<unsigned long long>(resident), retained ? "true" : "false",
+                different, ms(cold[1]), extra.c_str());
         }
         write_pipe(samples.data(), static_cast<DWORD>(samples.size() * sizeof(Latency)));
         write_pipe("RUN1", 4);

@@ -8,6 +8,7 @@ namespace okuread::native_app {
 namespace {
 using namespace prototype;
 using Clock=std::chrono::steady_clock;
+constexpr auto probe_budget=std::chrono::milliseconds(10000);
 // Avoid starting a driver-linked executable on a machine without that
 // driver. Windows could otherwise raise a loader error dialog before main.
 bool driver_present(const accelerator::Worker& candidate) {
@@ -15,11 +16,14 @@ bool driver_present(const accelerator::Worker& candidate) {
     wchar_t system[MAX_PATH]{};
     const auto n=GetSystemDirectoryW(system,MAX_PATH);
     if(!n || n>=MAX_PATH)return false;
-    const auto path=std::filesystem::path(system)/candidate.system_driver;
-    const auto attributes=GetFileAttributesW(path.c_str());
-    return attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY);
+    return accelerator::drivers_present(candidate,[&](std::wstring_view name){
+        const auto path=std::filesystem::path(system)/name;
+        const auto attributes=GetFileAttributesW(path.c_str());
+        return attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY);
+    });
 }
 struct Packet{ipc::Kind kind;std::vector<std::byte> bytes;};
+struct WorkerChannelClosed final : std::runtime_error { using std::runtime_error::runtime_error; };
 std::optional<Packet> packet(Process& child,std::vector<std::byte>& buffer){
     const bool open=child.read_some(buffer,ipc::maximum_payload+sizeof(ipc::Header)+65536);
     if(buffer.size()>=sizeof(ipc::Header)){
@@ -30,7 +34,8 @@ std::optional<Packet> packet(Process& child,std::vector<std::byte>& buffer){
             buffer.erase(buffer.begin(),buffer.begin()+sizeof(h)+h.bytes);return result;
         }
     }
-    require(open,"Worker channel closed.");return {};
+    if(!open)throw WorkerChannelClosed("Worker channel closed.");
+    return {};
 }
 void send(Process& child,ipc::Kind kind,RequestToken token={},HWND source=nullptr,unsigned parameter=0){
     const auto bytes=ipc::packet(kind,ipc::encode({kind,token,reinterpret_cast<std::uint64_t>(source),parameter}));child.write(bytes);
@@ -55,11 +60,11 @@ void Broker::probe_workers() noexcept {
     unsigned mask=1;
     for (const auto* candidate:accelerator::candidates(accelerator::compiled,false)) {
         if(stopping_)return;
-        if(!candidate)continue;
+        if(!candidate || !candidate->selectable())continue;
         try {
             if(!driver_present(*candidate))continue;
             Process probe(directory_/candidate->executable,L"--probe");
-            const auto end=Clock::now()+std::chrono::seconds(10);
+            const auto end=Clock::now()+probe_budget;
             while(!probe.wait(40))if(stopping_ || Clock::now()>=end)break;
             if(!stopping_ && !probe.running() && probe.exit_code()==0) {
                 mask|=accelerator::mask(candidate->backend);
@@ -132,17 +137,59 @@ void Broker::run() noexcept {
     // request that created them; any cancel (Close, Pause, desktop change)
     // drops them. Generated and file workers have none and get no notice.
     bool capture_targets{};std::uint64_t capture_epoch{};
-    const auto stop_worker=[&](){RemovePropW(owner_,L"OkuRead.App.Accelerator");worker.reset();worker_ready=false;scheduled_hint_active=false;capture_targets=false;input.clear();retired.reset();deadline_.cancel();residence.released_all();location(0);SetPropW(owner_,L"OkuRead.App.WorkerPid",nullptr);SetPropW(owner_,L"OkuRead.App.ModelsPreloaded",nullptr);};
+    const auto publish_backend=[&](const accelerator::Worker* selected){
+        if(selected)SetPropW(owner_,L"OkuRead.App.Accelerator",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(selected->backend)));
+        else RemovePropW(owner_,L"OkuRead.App.Accelerator");
+        // Refresh the existing Settings live region on the UI thread even
+        // though the set of manually selectable engines has not changed.
+        if constexpr(accelerator::compiled.amd)
+            if(fixture_.empty() && (selected || worker_ready))PostMessageW(owner_,backend_availability_message,0,0);
+    };
+    const auto stop_worker=[&](){publish_backend(nullptr);worker.reset();worker_ready=false;scheduled_hint_active=false;capture_targets=false;input.clear();retired.reset();deadline_.cancel();residence.released_all();location(0);SetPropW(owner_,L"OkuRead.App.WorkerPid",nullptr);SetPropW(owner_,L"OkuRead.App.ModelsPreloaded",nullptr);};
     unsigned selection=preferred_.load();
     bool exhausted{};
-    const auto start_worker=[&](Clock::time_point end,const auto& cancelled,std::chrono::milliseconds budget){
+    // HIP is automatic-only, including the tail after an unavailable
+    // explicit choice. Never replay a command or change the saved choice.
+    bool awaiting_ready{},ignore_idle_exit{};
+    accelerator::AmdAvailability amd_state;
+    const auto amd_active=[&](){
+        return accelerator::compiled.amd && active && active->backend==accelerator::Backend::amd;
+    };
+    const auto selection_build=[&](){
+        auto build=accelerator::compiled;
+        if(!amd_state.eligible(epoch_.load()))build.amd=false;
+        return build;
+    };
+    const auto note_amd_fault=[&](bool stopped){
+        if(!worker || !amd_active())return;
+        // Before ready, a bad handshake or a startup hang is itself a
+        // fault. Afterwards only an unexpected exit counts. A reported
+        // model failure or missing runtime must remain visible on Refresh.
+        if(!awaiting_ready && !stopped)return;
+        if(stopped){
+            const auto exit=accelerator::exit_failure(*active,worker->exit_code());
+            if(exit==WorkflowFailure::files || (!awaiting_ready && exit==WorkflowFailure::timed_out))return;
+        }
+        amd_state.faulted=true;
+    };
+    const auto stop_idle_worker=[&](){
+        // An acknowledged failure or cancellation can be followed by a
+        // channel close. Keep its original outcome, including file errors.
+        if(amd_active() && !stopping_ && !retired && !ignore_idle_exit)
+            note_amd_fault(!worker->running());
+        stop_worker();
+    };
+    const auto start_worker=[&](Clock::time_point end,const auto& cancelled,std::chrono::milliseconds budget,
+                                std::optional<WorkflowFailure>* read_failure=nullptr){
+        ignore_idle_exit=false;
         if(worker){
             require(deadline_.arm(worker->pid(),budget),"Worker deadline unavailable.");
             return;
         }
         exhausted=false;
+        const auto startup_epoch=epoch_.load();
         const auto args=fixture_.empty()?L"--parent-pid "+std::to_wstring(GetCurrentProcessId()):fixture_;
-        for(const auto* candidate:accelerator::candidates(accelerator::compiled,!fixture_.empty(),selection)){
+        for(const auto* candidate:accelerator::candidates(selection_build(),!fixture_.empty(),selection)){
             if(!candidate)continue;
             active=candidate;
             if(fixture_.empty() && !driver_present(*candidate))continue;
@@ -152,25 +199,50 @@ void Broker::run() noexcept {
                 const auto error=GetLastError();
                 if(error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND)continue;
             }
-            worker=std::make_unique<Process>(executable,args);
+            try{
+                worker=std::make_unique<Process>(executable,args);
+            }catch(const Process::ImageRejected&){
+                // No child exists to report an exit code. Fail this request
+                // normally, and exclude only a rejected automatic candidate.
+                if(amd_active())amd_state.faulted=true;
+                throw;
+            }
+            awaiting_ready=false;
+            // An automatic HIP probe runs before any capture or model load.
+            // Bound this handshake independently of the full read deadline.
+            // A speculative preload still gets a fresh foreground attempt.
+            const auto probe_end=Clock::now()+probe_budget;
             SetPropW(owner_,L"OkuRead.App.WorkerPid",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(worker->pid())));
             try {
                 const auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(end-Clock::now());
                 require(remaining.count()>0 && deadline_.arm(worker->pid(),remaining),"Worker deadline unavailable.");
+                awaiting_ready=true;
                 for(;;){
-                    require(!cancelled() && Clock::now()<end,"Worker startup cancelled.");
+                    const auto now=Clock::now();
+                    if(read_failure && amd_active() && now>=probe_end){
+                        amd_state.faulted=true;
+                        *read_failure=WorkflowFailure::timed_out;
+                        throw std::runtime_error("AMD worker readiness timed out.");
+                    }
+                    require(!cancelled() && now<end,"Worker startup cancelled.");
                     if(auto value=packet(*worker,input)){
                         require(value->kind==ipc::Kind::ready && message_token(*value)==RequestToken{},"Worker readiness invalid.");
-                        worker_ready=true;
-                        SetPropW(owner_,L"OkuRead.App.Accelerator",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(candidate->backend)));
+                        awaiting_ready=false;worker_ready=true;
+                        publish_backend(candidate);
                         return;
                     }
                     worker->wait_output(10);
                 }
-            } catch(...) {
+            } catch(const WorkerChannelClosed&) {
+                // Only a silent exit can decline. A complete but malformed
+                // reply may have consumed the whole input buffer already.
                 if(!fixture_.empty() || worker_ready ||
                    cancelled() || Clock::now()>=end || !input.empty() || !worker->wait(500) ||
                    !accelerator::declined(*candidate,worker->exit_code()))throw;
+                // Avoid re-probing unsupported devices on every Refresh if
+                // the fallback worker has no retention. Close, Pause or a
+                // display invalidation revokes this epoch.
+                if(amd_active())amd_state.decline_epoch=startup_epoch;
                 deadline_.cancel();
                 worker.reset();
                 SetPropW(owner_,L"OkuRead.App.WorkerPid",nullptr);
@@ -190,7 +262,7 @@ void Broker::run() noexcept {
             std::optional<Request> request;std::optional<RequestToken> hint;std::uint64_t hint_revision{};
             {std::unique_lock lock(mutex_);wake_.wait_for(lock,std::chrono::milliseconds(20),[&]{return stopping_ || pending_ || test_hint_ || residency_revision_.load()!=residency_revision;});
              if(stopping_)break;if(pending_){request=std::move(pending_);pending_.reset();}hint=std::move(test_hint_);test_hint_.reset();hint_revision=hint_revision_;}
-            if(worker && !worker->running())stop_worker();
+            if(worker && !worker->running())stop_idle_worker();
             // Only switch between requests. Never cancel a ticket or repeat
             // its capture just because the user changed a setting.
             const auto next=preferred_.load();
@@ -200,6 +272,9 @@ void Broker::run() noexcept {
                     stop_worker();
                 }
                 active=nullptr;
+                // A deliberate engine change lets the user try Automatic
+                // again after a driver fault. A read never retries itself.
+                amd_state={};
                 selection=next;
                 preload_attempted=true;
             }
@@ -230,7 +305,7 @@ void Broker::run() noexcept {
                         residence.configure({std::chrono::milliseconds(previous_keep?gpu_idle_ms_.load():0),std::chrono::milliseconds(memory_idle_ms_.load())});
                         residence.automatic(automatic_);
                     }
-                    if(worker)try{send(*worker,ipc::Kind::residency,{},nullptr,options(previous_keep));}catch(...){stop_worker();}
+                    if(worker)try{send(*worker,ipc::Kind::residency,{},nullptr,options(previous_keep));}catch(...){stop_idle_worker();}
                     if(previous_keep && !configured_keep && gpu_idle_ms_.load()>0)preload_attempted=false;
                     if(!previous_keep)SetPropW(owner_,L"OkuRead.App.ModelsPreloaded",nullptr);
                     configured_keep=previous_keep;
@@ -269,7 +344,7 @@ void Broker::run() noexcept {
                                 }else worker->wait_output(10);
                             }
                             deadline_.cancel();
-                        }catch(...){stop_worker();}
+                        }catch(...){stop_idle_worker();}
                     }
                 }
                 if(preload_ && keep_gpu() && gpu_idle_ms_.load()>0 && !preload_attempted){
@@ -282,8 +357,9 @@ void Broker::run() noexcept {
                         std::lock_guard lock(mutex_);
                         return pending_ && Clock::now()-pending_->queued>=std::chrono::milliseconds(250);
                     };
-                    const auto budget=std::min(request_budget_,std::chrono::milliseconds(10000));
+                    const auto budget=std::min(request_budget_,probe_budget);
                     const auto end=Clock::now()+budget;bool ready{},interrupted{};
+                    const auto preload_terminations=deadline_.terminations();
                     const auto count=reinterpret_cast<UINT_PTR>(GetPropW(owner_,L"OkuRead.App.PreloadStarts"));
                     SetPropW(owner_,L"OkuRead.App.PreloadStarts",reinterpret_cast<HANDLE>(count+1));
                     SetPropW(owner_,L"OkuRead.App.PreloadState",reinterpret_cast<HANDLE>(1));
@@ -298,13 +374,29 @@ void Broker::run() noexcept {
                                 if(retired && token==*retired && (value->kind==ipc::Kind::status || value->kind==ipc::Kind::cancelled))continue;
                                 require(token==RequestToken{},"Model preload authority invalid.");
                                 if(value->kind==ipc::Kind::prepared){ready=true;break;}
-                                if(value->kind==ipc::Kind::failure || value->kind==ipc::Kind::cancelled)break;
+                                if(value->kind==ipc::Kind::failure || value->kind==ipc::Kind::cancelled){
+                                    ignore_idle_exit=true;
+                                    // Give the next request a fresh system driver
+                                    // after a failed AMD preload. The reported
+                                    // failure does not blacklist the adapter.
+                                    if(value->kind==ipc::Kind::failure && amd_active())stop_worker();
+                                    break;
+                                }
                                 require(value->kind==ipc::Kind::status,"Model preload reply invalid.");
                             }else worker->wait_output(10);
                         }
                         deadline_.cancel();
                     }catch(...){
                         interrupted=cancelled();
+                        if(!interrupted && worker && amd_active()){
+                            const bool stopped=worker->wait(50);
+                            interrupted=cancelled();
+                            // A slow speculative preload can exhaust its
+                            // shorter deadline before the HIP probe finishes.
+                            if(!interrupted && deadline_.terminations()==preload_terminations &&
+                               (stopped ? worker->exit_code()!=worker_exit_deadline : Clock::now()<end))
+                                note_amd_fault(stopped);
+                        }
                         // No frame or inference is active in this phase. A
                         // blocked model loader must not delay Close or Quit;
                         // its process job owns all unfinished setup resources.
@@ -365,7 +457,7 @@ void Broker::run() noexcept {
                 // The legacy foreground wire slot stays empty.
                 const auto request_start=Clock::now();auto end=request_start+request_budget_;bool preparing{};PreparationSequence preparation_sequence;
                 latency(L"OkuRead.Latency.BeforeReadUs",phase);phase=Clock::now();
-                start_worker(end,cancelled,request_budget_);
+                start_worker(end,cancelled,request_budget_,&cause);
                 latency(L"OkuRead.Latency.WorkerStartUs",phase);phase=Clock::now();
                 previous_keep=keep_gpu();if(fixture_!=L"--generated-ocr-once"){const auto policy=options(previous_keep);configured_extra=(policy&4U)==0;send(*worker,ipc::Kind::residency,{},nullptr,policy);}
                 if(fixture_==L"--silent-cancel-protocol-fixture"){SetPropW(owner_,L"OkuRead.Test.BeforeSend",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(ticket.token.request)));Sleep(100);}
@@ -458,6 +550,7 @@ void Broker::run() noexcept {
                         }
                         if(value->kind==ipc::Kind::failure && token==ticket.token){
                             ipc::Reader r{value->bytes};(void)r.token();const auto message=r.text();r.end();
+                            ignore_idle_exit=true;
                             cause=failure_from_worker_message(message);
                             capture_unwound=worker_message::recoverable_capture(message);
                         }
@@ -477,16 +570,22 @@ void Broker::run() noexcept {
                 latency(L"OkuRead.Latency.DecodeUs",phase);
                 decoded_at=Clock::now();
                 require(output.header.session==ticket.token.session && output.header.request==ticket.token.request,"Native snapshot authority invalid.");
+                if(amd_active())amd_state.read_outcome({});
                 if(fixture_==L"--generated-ocr-once"){require(worker->wait(5000),"Generated worker did not stop.");stop_worker();}
             }catch(...){
                 deadline_.cancel();
                 // Failure path only: a stopped worker's exit code can name the cause.
                 if(!cancelled()){
-                    if(deadline_.terminations()!=terminations)cause=WorkflowFailure::timed_out; // Killed at its time limit.
-                    else if(worker && active && (!cause || *cause==WorkflowFailure::ocr_worker) && worker->wait(50))
+                    const bool timed_out=deadline_.terminations()!=terminations;
+                    const bool stopped=!timed_out && worker && active && (!cause || *cause==WorkflowFailure::ocr_worker) && worker->wait(50);
+                    if(!worker_completed && !cause && !cancelled())note_amd_fault(stopped);
+                    if(timed_out)cause=WorkflowFailure::timed_out; // Killed at its time limit.
+                    else if(stopped)
                         if(const auto exit=accelerator::exit_failure(*active,worker->exit_code()))cause=*exit;
-                    if(exhausted && !cause)cause=accelerator::unavailable_failure(accelerator::compiled);
+                    if(exhausted && !cause)cause=accelerator::unavailable_failure(selection_build());
                     if(active && cause==WorkflowFailure::nvidia_gpu)cause=active->missing_device;
+                    if(sent && !worker_completed && cause && amd_active() && !cancelled())
+                        amd_state.read_outcome(cause);
                     if(cause)output.failure=static_cast<std::uint8_t>(*cause);
                 }
                 if(capture_unwound && worker && worker_ready && sent && !cancelled() &&
@@ -498,7 +597,9 @@ void Broker::run() noexcept {
                     // An idle real worker has no cancellation to acknowledge.
                     // Preserve its models rather than waiting five seconds for
                     // a reply that cannot arrive, then killing it needlessly.
+                    ignore_idle_exit=true;
                 }else if(worker && (sent || wake_hint_sent) && cancelled()){
+                    const auto cancel_limit=Clock::now()+std::chrono::seconds(5);
                     try{
                         require(deadline_.arm(worker->pid(),std::chrono::milliseconds(5000)),"Cancellation deadline unavailable.");
                         send(*worker,ipc::Kind::cancel,ticket.token);const auto end=Clock::now()+std::chrono::seconds(5);bool drained{};
@@ -517,7 +618,14 @@ void Broker::run() noexcept {
                             }else worker->wait_output(10);
                         }
                         require(drained,"Worker did not drain.");retired=ticket.token;deadline_.cancel();
-                    }catch(...){stop_worker();}
+                    }catch(...){
+                        // A prompt cancellation keeps the engine eligible. If
+                        // a dispatched read also exhausted its drain deadline,
+                        // don't send the next user request back to that worker.
+                        if(sent && amd_active() && (deadline_.terminations()!=terminations || Clock::now()>=cancel_limit))
+                            amd_state.read_outcome(WorkflowFailure::timed_out);
+                        stop_worker();
+                    }
                 }else stop_worker();
             }
             if(decoded_at!=Clock::time_point{})latency(L"OkuRead.Latency.BrokerFinishUs",decoded_at);

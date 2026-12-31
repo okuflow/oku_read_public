@@ -83,6 +83,14 @@ releases retained assets and runtime libraries. CUDA context memory can remain
 until process termination, so GPU-model release does not promise that the
 device-global allocation counter becomes zero.
 
+The Windows HIP worker follows the same timers. GPU release
+destroys its streams, modules, models, shared buffers and scratch. The
+selected system HIP library stays loaded until worker exit because unloading
+and loading it repeatedly can accumulate driver memory. Its driver can
+retain GPU allocations even when the worker acknowledges zero resident
+model devices. A reload checks the adapter identity and device operations
+again while reading the pinned models. It discards a load on failure.
+
 The UI enforces RAM retention at least as long as GPU retention. Only interval,
 appearance and these timers are persisted. Auto refresh, Click through and Show
 text reset on Close. Retention adds no background inference, image/text files

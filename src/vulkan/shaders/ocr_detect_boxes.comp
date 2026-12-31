@@ -63,11 +63,23 @@ layout(push_constant) uniform Params {
     int max_quads;
 } p;
 
+#ifdef OKUREAD_PARALLEL_BOXES
+// On the HIP worker a group cooperates on each candidate in its block of
+// 128 pixels. A large tilted component would otherwise serialize hundreds
+// of thousands of probability samples on one lane.
+shared int rootCount;
+shared int roots[128];
+shared float partial[128];
+shared int sizes[128];
+
+void scoreRoot(int i) {
+#else
 void main() {
     int i = int(gl_GlobalInvocationID.x);
     if (i >= p.w * p.h || labels[i] != i || comps[i].n < 9) {
         return;
     }
+#endif
     float u0 = intBitsToFloat(comps[i].u0_bits);
     float u1 = intBitsToFloat(comps[i].u1_bits);
     float v0 = intBitsToFloat(comps[i].v0_bits);
@@ -101,6 +113,44 @@ void main() {
     precise float sum = 0.0;
     precise float correction = 0.0;
     int samples = 0;
+#ifdef OKUREAD_PARALLEL_BOXES
+    int width = x1 - x0 + 1;
+    if (width <= 0 || y1 < y0) return;
+    int area = width * (y1 - y0 + 1);
+    int lane = int(gl_LocalInvocationID.x);
+    for (int m = lane; m < area; m += 128) {
+        int x = x0 + m % width;
+        int y = y0 + m / width;
+        float u = float(x) * cc + float(y) * ss;
+        float v = -float(x) * ss + float(y) * cc;
+        if (u >= u0 && u <= u1 && v >= v0 && v <= v1) {
+            precise float term = prob[y * p.w + x] - correction;
+            precise float next = sum + term;
+            correction = (next - sum) - term;
+            sum = next;
+            ++samples;
+        }
+    }
+    partial[lane] = sum;
+    sizes[lane] = samples;
+    barrier();
+    for (int step = 64; step > 0; step /= 2) {
+        if (lane < step) {
+            partial[lane] += partial[lane + step];
+            sizes[lane] += sizes[lane + step];
+        }
+        barrier();
+    }
+    if (lane != 0) return;
+    sum = partial[0];
+    samples = sizes[0];
+    // Reproduce the original summation order near the decision boundary.
+    // The seven pairwise additions may round a score by a few ulps.
+    if (samples > 0 && abs(sum / float(samples) - 0.4) < 0.00001) {
+        sum = 0.0;
+        correction = 0.0;
+        samples = 0;
+#endif
     for (int y = y0; y <= y1; ++y) {
         for (int x = x0; x <= x1; ++x) {
             float u = float(x) * cc + float(y) * ss;
@@ -114,6 +164,9 @@ void main() {
             }
         }
     }
+#ifdef OKUREAD_PARALLEL_BOXES
+    }
+#endif
     float score = sum;
     if (samples == 0 || isnan(score) || isinf(score) || (score / float(samples) < 0.4)) {
         return;
@@ -154,3 +207,23 @@ void main() {
         quads[slot] = q;
     }
 }
+
+#ifdef OKUREAD_PARALLEL_BOXES
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (gl_LocalInvocationID.x == 0) rootCount = 0;
+    barrier();
+    int safe = min(i, p.w * p.h - 1);
+    if (i == safe && labels[safe] == i && comps[safe].n >= 9) {
+        int slot = atomicAdd(rootCount, 1);
+        roots[slot] = i;
+    }
+    barrier();
+    // All lanes visit the same roots, even the ones that had no candidate.
+    // No lane can start overwriting partial sums before lane zero finishes.
+    for (int j = 0; j < rootCount; ++j) {
+        scoreRoot(roots[j]);
+        barrier();
+    }
+}
+#endif

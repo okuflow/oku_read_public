@@ -2,6 +2,7 @@
 // wire tests. Runs identically on Windows (MSVC) and Linux (GCC/Clang) to prove
 // shared OCR geometry, recognition policy, and ORP3->OAN1 wire encoding stay
 // unified without pulling in CUDA, Vulkan, ncnn, or Win32 headers.
+#include "../src/gpu/word_spaces.hpp"
 #include "ocr_word.hpp"
 #include "detection_merge.hpp"
 #include "candidate_geometry.hpp"
@@ -831,6 +832,66 @@ void worker_wire_to_native_decoder_round_trip() {
     });
 }
 
+void word_space_contract() {
+    using okuread::gpu_ocr::WordSpaces;
+    using Kind = WordSpaces::Kind;
+    // The first class is the blank and the last one the space.
+    const std::string_view classes = "#abeilmG14,\" ";
+    std::vector<std::string> dictionary;
+    for (const char c : classes) dictionary.emplace_back(1,c);
+    const WordSpaces rule{dictionary,[](std::string_view s) {
+        const char c = s.front();
+        return c >= 'a' && c <= 'z' ? Kind::letter : c == 'G' ? Kind::capital :
+               c == '1' || c == '4' ? Kind::digit : Kind::other;
+    }};
+    // One symbol per step: a period is a blank, a digit in score an added space.
+    const auto read = [&](std::string_view line, std::initializer_list<std::pair<int,float>> scores) {
+        std::vector<int> winners;
+        for (const char c : line) winners.push_back(c == '.' ? 0 : static_cast<int>(classes.find(c)));
+        std::vector<WordSpaces::Token> tokens;
+        for (int t=0; t<static_cast<int>(line.size()); ++t) {
+            const auto added = std::ranges::find(scores,t,&std::pair<int,float>::first);
+            if (added != scores.end()) tokens.push_back({static_cast<int>(classes.size())-1,t,t,added->second});
+            if (winners[t] && t && winners[t] == winners[t-1]) tokens.back().last = t;
+            else if (winners[t]) tokens.push_back({winners[t],t,t,.99f});
+        }
+        // The CUDA decoder marks its added spaces instead of sending the winners.
+        auto marked = tokens;
+        for (auto& t : marked) if (!winners[static_cast<std::size_t>(t.first)]) t.id = -t.id;
+        const bool doubt = rule.filter(tokens,winners);
+        check(rule.filter(marked) == doubt && std::ranges::equal(marked,tokens,[](const auto& a, const auto& b) {
+            return a.id == b.id && a.first == b.first && a.last == b.last && a.confidence == b.confidence;
+        }), "marked spaces give the same reading");
+        std::string text;
+        for (const auto& t : tokens) text += classes[static_cast<std::size_t>(t.id)];
+        return std::pair{text,doubt};
+    };
+    using Result = std::pair<std::string,bool>;
+    check(read("a.b.e",{}) == Result{"abe",false}, "blank gaps add nothing");
+    check(read("a.b.e.a b.e",{}) == Result{"abea be",false}, "the model's own space stays");
+    check(read("a.b.e.a.b",{{5,.02f}}) == Result{"abeab",false}, "an ordinary gap is no space");
+    check(read("a.b.e.a.b",{{5,.3f}}) == Result{"abeab",true}, "a likely space in an ordinary gap needs a second look");
+    check(read("a.b.e....a.b.e",{{7,.12f}}) == Result{"abe abe",false}, "a wide gap separates words");
+    check(read("a.b.e....a.b.e",{{7,.05f}}) == Result{"abeabe",false}, "a wide gap with a very low score does not");
+    check(read("a...b...e...a...b",{{6,.4f}}) == Result{"abeab",true}, "letter-spaced words stay whole");
+    check(read("a...b...e......a...b",{{11,.4f}}) == Result{"abe ab",false}, "a wider gap in letter-spaced text separates words");
+    // In a short line the gap in question must not raise the usual one.
+    check(read("b....a.e",{{3,.12f}}) == Result{"b ae",false}, "a wide gap separates one letter from the next word");
+    check(read("b..a.e",{{2,.12f}}) == Result{"bae",false}, "a slightly wider gap in a short line does not");
+    check(read("b....a",{{3,.12f}}) == Result{"ba",false}, "a single gap has nothing to compare with");
+    // A narrow letter leaves less room beside it, and a wide one more.
+    check(read("a.b.e...a.b.e",{{6,.19f}}) == Result{"abe abe",false}, "three steps and a fair score separate words");
+    check(read("a.b.e..a.b.e",{{6,.19f}}) == Result{"abeabe",false}, "two steps do not");
+    check(read("a.b.e..i.b.e",{{6,.19f}}) == Result{"abe ibe",false}, "a narrow letter leaves less room");
+    check(read("a.b.m...a.b.e",{{6,.19f}}) == Result{"abmabe",false}, "a wide letter leaves more room");
+    check(read("a.b.m....a.b.e",{{6,.19f}}) == Result{"abm abe",false}, "a wide gap after a wide letter separates words");
+    // Number, unit and capital after a word. A comma in code.
+    check(read("a.b.e.1.4.b.a",{{5,.01f},{9,.01f}}) == Result{"abe 14 ba",false}, "a number between words keeps its spaces");
+    check(read("a.b.G.4",{{3,.01f},{5,.01f}}) == Result{"ab G 4",false}, "a capital after a small letter keeps its space");
+    check(read("1.4,.\".a.b\"",{{4,.45f}}) == Result{"14,\"ab\"",true}, "a comma in code adds no space");
+    check(read("aa.bb..ee",{{2,.02f},{6,.05f}}) == Result{"abe",false}, "held letters are one letter");
+}
+
 } // namespace
 
 int main() {
@@ -846,6 +907,7 @@ int main() {
         large_type_and_regional_proof_contract();
         recognition_policy_trials_schedule_and_compact_contract();
         worker_wire_to_native_decoder_round_trip();
+        word_space_contract();
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "UNHANDLED EXCEPTION: %s\n", ex.what());
         return 1;

@@ -82,15 +82,31 @@
       }
     },
     {
+      "name": "msvc-amd",
+      "displayName": "Windows AMD HIP, DirectML, Vulkan and CPU",
+      "inherits": "msvc-directml",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "cacheVariables": {
+        "OKUREAD_ENABLE_AMD": "ON",
+        "OKUREAD_AMD_TARGETS": "",
+        "OKUREAD_AMD_CHECK_LDS": "ON",
+        "OKUREAD_AMD_ADAPTIVE_LAYOUT": "ON"
+      }
+    },
+    {
       "name": "msvc-hybrid",
-      "displayName": "Windows CUDA, DirectML, Vulkan and CPU",
+      "displayName": "Windows CUDA, AMD HIP, DirectML, Vulkan and CPU",
       "inherits": "msvc-prototype",
       "binaryDir": "${sourceDir}/.work/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "OKUREAD_ENABLE_VULKAN": "ON",
         "OKUREAD_ENABLE_DIRECTML": "ON",
-        "OKUREAD_VULKAN_REQUIRE_NCNN": "ON"
+        "OKUREAD_VULKAN_REQUIRE_NCNN": "ON",
+        "OKUREAD_ENABLE_AMD": "ON",
+        "OKUREAD_AMD_TARGETS": "",
+        "OKUREAD_AMD_CHECK_LDS": "ON",
+        "OKUREAD_AMD_ADAPTIVE_LAYOUT": "ON"
       }
     },
     {
@@ -209,6 +225,10 @@
     {
       "name": "msvc-directml",
       "configurePreset": "msvc-directml"
+    },
+    {
+      "name": "msvc-amd",
+      "configurePreset": "msvc-amd"
     },
     {
       "name": "msvc-hybrid",
@@ -337,6 +357,22 @@
     {
       "name": "msvc-directml",
       "configurePreset": "msvc-directml",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "msvc-amd",
+      "configurePreset": "msvc-amd",
       "filter": {
         "include": {
           "label": "^window-free$"

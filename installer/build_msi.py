@@ -25,6 +25,7 @@ ET.register_namespace("", NS)
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STORAGE = Path(os.environ.get("OKUREAD_WORK_DIR") or (REPO_ROOT / ".work"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
+from amd import qualification as amd  # noqa: E402
 from cuda_targets import InstallerMedia, builder_targets, installer_media, release_architectures  # noqa: E402
 from directml.stage_models import verify, verify_staged  # noqa: E402
 COMMON_PROGRAMS = ("oku_read.exe", "oku_read_document.exe", "oku_read_snapshot_decoder.exe")
@@ -34,6 +35,8 @@ DIRECTML_WORKER = "oku_read_directml_worker.exe"
 CPU_WORKER = "oku_read_cpu_worker.exe"
 VULKAN_WORKER = "oku_read_vulkan_worker.exe"
 DIRECTML_DLLS = ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "directml.dll")
+CGC_BENCHMARK_FILES = {"oku_read_winml_cgc_accuracy.exe", "winmlruntimecore.dll", "winmlcgep.dll",
+                       "cgc_ir.dll", "cgc_ref.dll", "dxcgc.dll"}
 TASKS = ("det/medium", "det/tiny", "rec/medium", "rec/small")
 CPU_GRAPHS = tuple(f"models/{task}/inference.onnx" for task in TASKS)
 DIRECTML_GRAPHS = tuple(f"models/directml/{name}.onnx" for name in ("det", "det-tiny", "rec", "rec-small"))
@@ -46,7 +49,7 @@ CUDA_IMPORTS = ("tensorrt_", "nvcuda", "cudart", "nvrtc", "nvinfer", "nvonnxpars
 NCNN_MANIFEST = "models/ncnn/manifest.json"
 PRODUCT_LINKS = ("Privacy: https://okuread.okuflow.com/privacy/\n"
                  "License: https://okuread.okuflow.com/license/\n")
-OFFLINE_NOTICE = ("The included models support ONNX Runtime on CPU or DirectML and ncnn on Vulkan. "
+OFFLINE_NOTICE = ("The included models support HIP on AMD Radeon, ONNX Runtime on CPU or DirectML and ncnn on Vulkan. "
                   "See licenses for the runtime, model and third-party notices.\n")
 
 
@@ -57,7 +60,10 @@ def check_layout(cache, version, *, portable=False, cuda_only=False, arch="x64")
     if settings.get("CMAKE_BUILD_TYPE") != "Release" or settings.get("CMAKE_PROJECT_VERSION") != version:
         raise ValueError("Package only a Release build matching --version.")
     flags = dict(INSTALLED_LAYOUT=True, BUILD_INSTALLER=not portable, ENABLE_CUDA=not portable,
-                 ENABLE_DIRECTML=not cuda_only, ENABLE_VULKAN=not cuda_only and arch == "x64")
+                 ENABLE_DIRECTML=not cuda_only, ENABLE_VULKAN=not cuda_only and arch == "x64",
+                 ENABLE_AMD=not cuda_only and arch == "x64")
+    if flags["ENABLE_AMD"]:
+        flags["AMD_ADAPTIVE_LAYOUT"] = True
     if not portable:
         flags["TENSORRT_RTX"] = arch == "arm64"
     for key, enabled in flags.items():
@@ -67,9 +73,14 @@ def check_layout(cache, version, *, portable=False, cuda_only=False, arch="x64")
 
 
 def check_imports(relative, dependencies, hybrid):
+    if Path(relative).name.lower() in CGC_BENCHMARK_FILES or CGC_BENCHMARK_FILES.intersection(dependencies):
+        raise ValueError(f"Experimental Windows ML CGC is excluded from releases: {relative}")
     directml = hybrid and (relative == DIRECTML_WORKER or relative.lower() in DIRECTML_DLLS)
     vulkan = hybrid and relative == VULKAN_WORKER
     cpu = hybrid and relative == CPU_WORKER
+    # The AMD worker loads HIP from the installed driver after checking it.
+    if any(dep.startswith("amdhip64") for dep in dependencies):
+        raise ValueError(f"{relative} must not import HIP.")
     if not dependencies:
         raise ValueError(f"No imports in {relative}.")
     if relative not in MSI_PROGRAMS and not relative.startswith("runtime/") and any(dep.startswith(CUDA_IMPORTS) for dep in dependencies):
@@ -113,16 +124,17 @@ def copy_offline_payload(build, copy, crt, openmp, arch="x64"):
     if assets["models/rec/medium/dictionary.bin"][1] != DICTIONARY_SHA:
         raise ValueError("DirectML and CUDA dictionaries differ.")
     ncnn = ncnn_assets() if arch == "x64" else {}
-    for relative, pin in ncnn.items():
+    hip = amd.amd_assets() if arch == "x64" else {}
+    for relative, pin in (ncnn | hip).items():
         verify(build / relative, pin)
     # An older executable left after a partial rebuild could otherwise
     # reject every graph even though the staged files themselves are valid.
     graphs = {DIRECTML_WORKER: DIRECTML_GRAPHS,
-              CPU_WORKER: CPU_GRAPHS, VULKAN_WORKER: (NCNN_MANIFEST,)}
-    pins = assets | ncnn
+              CPU_WORKER: CPU_GRAPHS, VULKAN_WORKER: (NCNN_MANIFEST,), amd.WORKER: tuple(hip)}
+    pins = assets | ncnn | hip
     workers = [DIRECTML_WORKER, CPU_WORKER]
-    if ncnn:
-        workers.append(VULKAN_WORKER)
+    if arch == "x64":
+        workers += [VULKAN_WORKER, amd.WORKER]
     for name in workers:
         binary = copy(build / name, name).read_bytes()
         for graph in graphs[name]:
@@ -131,7 +143,7 @@ def copy_offline_payload(build, copy, crt, openmp, arch="x64"):
     for relative, (_, sha) in pins.items():
         copy(build / relative, relative, sha)
     copy(crt / "msvcp140_1.dll", "msvcp140_1.dll")
-    if not ncnn:
+    if arch != "x64":
         return
     copy(REPO_ROOT / "installer/ncnn-LICENSE.txt", "licenses/ncnn-LICENSE.txt")
     if openmp is None:
@@ -296,7 +308,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.40")
+    p.add_argument("--version", default="0.2.41")
     p.add_argument("--arch", choices=("x64","arm64"), default="x64")
     p.add_argument("--cuda-only", action="store_true", help="Explicitly package a CUDA-only build")
     p.add_argument("--openmp", type=Path, help="x64 OpenMP redist directory alongside the CRT")
@@ -320,6 +332,8 @@ def main():
     else:
         media = installer_media(builder_targets(shipping))
     hybrid = not a.cuda_only
+    if hybrid and not spark:
+        amd.require_tested()
     out = local_output(a.output); out.mkdir(parents=True, exist_ok=False)
     staged = Payload(out)
     payload, identities, copy = staged.root, staged.files, staged.copy
@@ -358,7 +372,7 @@ def main():
         copy(a.trt_license, "licenses/TensorRT-11.4-LICENSE.html")
     copy(a.cuda / "LICENSE", "licenses/CUDA-LICENSE.txt")
     notice = payload / "licenses/NOTICE.txt"
-    backend = "Supported NVIDIA RTX GPUs use CUDA first. " + OFFLINE_NOTICE if hybrid else ""
+    backend = "Supported NVIDIA RTX GPUs use CUDA first. Supported AMD Radeon GPUs use HIP. " + OFFLINE_NOTICE if hybrid else ""
     if spark:
         backend = "RTX Spark uses CUDA and TensorRT for RTX. DirectML and CPU use the bundled models.\n"
     notice.write_text("OkuRead\n"
@@ -442,7 +456,7 @@ def main():
                     custom_actions_sha256=digest(a.build / "oku_read_setup_actions.dll"),
                     wix_exit=completed.returncode, msi_installed=False)
     if hybrid:
-        manifest.update(directml=True, cpu=True, vulkan=not spark, tensorrt_rtx=spark)
+        manifest.update(directml=True, cpu=True, vulkan=not spark, amd=not spark, tensorrt_rtx=spark)
     # This manifest is published alongside the installer. Keep the local
     # output directory in the build log only.
     if completed.returncode == 0: manifest.update(msi=msi.name, msi_sha256=digest(msi), msi_bytes=msi.stat().st_size)

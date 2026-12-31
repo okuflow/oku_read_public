@@ -22,6 +22,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -116,8 +117,14 @@ class Context {
 public:
     // Picks the first adapter in DXGI high-performance order that is real
     // hardware with Shader Model 6.0. Never WARP. Throws NoDeviceError.
-    using DeviceFilter = bool (*)(ID3D12Device*);
-    explicit Context(DeviceFilter accept = nullptr);
+    // A preferred vendor restricts the choice to the first hardware
+    // adapter. Do not skip a faster card to run a vendor-specific worker.
+    using DeviceFilter = std::function<bool(ID3D12Device*)>;
+    // A vendor-specific worker can begin device discovery once the
+    // hardware adapter is known. Only accept() can approve the device.
+    using BeginDiscovery = std::function<void(LUID)>;
+    explicit Context(const DeviceFilter& accept = {}, std::uint32_t preferred_vendor = 0,
+                     const BeginDiscovery& begin = {});
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
@@ -136,7 +143,11 @@ public:
 
     // host_visible buffers live in cached system memory that shaders can also
     // read and write directly.
-    [[nodiscard]] Buffer create_storage_buffer(std::uint64_t bytes, bool host_visible = false) const;
+    // An empty result leaves the caller free to use separate allocations.
+    [[nodiscard]] std::vector<Buffer> try_create_storage_group(std::span<const std::uint64_t> sizes) const;
+    // Only the HIP tensor handoff requests a shared default heap.
+    [[nodiscard]] Buffer create_storage_buffer(std::uint64_t bytes, bool host_visible = false,
+                                               bool shared = false) const;
     [[nodiscard]] ComputePipeline create_compute_pipeline(std::span<const std::uint8_t> dxil,
                                                           std::uint32_t binding_count,
                                                           std::uint32_t push_bytes = 0) const;
@@ -182,6 +193,10 @@ public:
 
     // Waits for everything already submitted to queue(), by any user of it.
     void wait_idle() const;
+#ifdef OKUREAD_USE_AMD
+    // A resident AMD worker must not retain uploads or class posteriors.
+    void release_page_staging() const;
+#endif
 
 private:
     friend class Buffer;

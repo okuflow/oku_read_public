@@ -37,8 +37,12 @@ layout(push_constant) uniform Params {
 
 int find_root(int i) {
     int next = atomicOr(labels[i], 0);
+    if (next < 0) return -1;
     while (next != i) {
-        i = next;
+        int anc = atomicOr(labels[next], 0);
+        atomicMin(labels[i], anc);
+        if (anc == next) return next;
+        i = anc;
         next = atomicOr(labels[i], 0);
     }
     return i;
@@ -46,7 +50,7 @@ int find_root(int i) {
 
 void main() {
     int i = int(gl_GlobalInvocationID.x);
-    if (i >= p.w * p.h || atomicOr(labels[i], 0) < 0) {
+    if (i >= p.w * p.h) {
         return;
     }
     int x = i % p.w;
@@ -55,6 +59,7 @@ void main() {
         return;
     }
     int r = find_root(i);
+    if (r < 0) return;
     atomicMin(comps[r].u0_bits, x);
     atomicMax(comps[r].u1_bits, x);
     atomicMin(comps[r].v0_bits, y);

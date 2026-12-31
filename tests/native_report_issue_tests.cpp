@@ -280,6 +280,13 @@ void draft_shape()
     CHECK(contains(body(selected, false, 2, 2), L"Windows Graphics Capture, D3D11, CUDA, TensorRT"));
     selected.backend = okuread::prototype::accelerator::Backend::directml;
     CHECK(contains(body(selected, false, 2, 2), L"Windows Graphics Capture, D3D11, D3D12, DirectML"));
+    selected.backend = okuread::prototype::accelerator::Backend::amd;
+    const auto hip = body(selected, false, 2, 2);
+    if constexpr (okuread::prototype::accelerator::compiled.amd)
+        CHECK(contains(hip, L"Windows Graphics Capture, D3D11, D3D12, AMD HIP"));
+    else
+        CHECK(contains(hip, L"OCR path: no backend selected"));
+    CHECK(!contains(hip, L"DirectML") && !contains(hip, L"TensorRT"));
     CHECK(!contains(text, L"not listed"));
     CHECK(!contains(text, L"Last read"));
 }

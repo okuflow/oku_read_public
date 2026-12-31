@@ -19,6 +19,7 @@
 #include <bit>
 #include <chrono>
 #include <memory>
+#include <optional>
 
 namespace {
 using namespace okuread;
@@ -31,7 +32,11 @@ constexpr char preparation_failure[]="CPU models could not be loaded.";
 constexpr char prepared[]="CPU models are ready. Capture and OCR are stopped.";
 #else
 using namespace okuread::directml;
+#ifdef OKUREAD_USE_AMD
+constexpr char analysis_failure[]="AMD HIP OCR failed.";
+#else
 constexpr char analysis_failure[]="DirectML OCR failed.";
+#endif
 constexpr auto preparation_failure=worker_message::gpu_unavailable;
 constexpr char prepared[]="GPU models are ready. Capture and OCR are stopped.";
 #endif
@@ -50,6 +55,11 @@ OcrPipelineConfig verified_config() {
     config.tiny_detector=root/L"det/tiny/inference.onnx";
     config.recognizer=root/L"rec/medium/inference.onnx";
     config.small_recognizer=root/L"rec/small/inference.onnx";
+#elif defined(OKUREAD_USE_AMD)
+    config.detector=root/L"amd/det.bin";
+    config.tiny_detector=root/L"amd/det_tiny.bin";
+    config.recognizer=root/L"amd/rec.bin";
+    config.small_recognizer=root/L"amd/rec_small.bin";
 #else
     config.detector=root/L"directml/det.onnx";
     config.tiny_detector=root/L"directml/det-tiny.onnx";
@@ -63,10 +73,14 @@ OcrPipelineConfig verified_config() {
     return config;
 }
 
-#ifdef OKUREAD_USE_CPU
-// The installed worker can exercise its CPU runtime, models and decoder even
-// on CI machines without a display or Graphics Capture support.
-bool offscreen_cpu_test() {
+#if defined(OKUREAD_USE_CPU) || defined(OKUREAD_USE_AMD)
+// A fixed synthetic word exercises the complete installed model set without
+// capture, external fixture files or a desktop.
+#ifdef OKUREAD_USE_AMD
+bool offscreen_test(amd::Runtime::Library library = {}) {
+#else
+bool offscreen_test() {
+#endif
     constexpr int width=256,height=96;
     constexpr unsigned glyphs[][7]={{30,17,17,30,20,18,17},{31,16,16,30,16,16,31},
                                      {14,17,17,31,17,17,17},{30,17,17,17,17,17,30}};
@@ -77,12 +91,18 @@ bool offscreen_cpu_test() {
             pixels[pos]=pixels[pos+1]=pixels[pos+2]=0;
         }
     }
+#ifdef OKUREAD_USE_AMD
+    OcrPipeline pipeline(verified_config(),amd::Session::probe(std::move(library)));
+#else
     OcrPipeline pipeline(verified_config());
+#endif
     const auto page=pipeline.analyze_bgra(pixels,width,height);
     for(const auto& word:page.words)if(word.text=="READ")return true;
     return false;
 }
+#endif
 
+#ifdef OKUREAD_USE_CPU
 struct Runtime {
     OcrPipeline pipeline;
     cpu::Capture capture;
@@ -104,7 +124,28 @@ std::uint64_t private_bytes() noexcept {
 }
 bool probe() { return cpu::Engine::supported() && cpu::Capture::supported(); }
 #else
+#ifdef OKUREAD_USE_AMD
+bool probe(amd::Selection* checked = nullptr) {
+    try {
+        auto adapter = amd::Session::probe();
+        // Only these chips have been tested. Any other Radeon must first read
+        // the test word, so that a wrong result selects another worker.
+        const auto& runtime = adapter.selected().runtime;
+        if (runtime.info().architecture != "gfx1034" && !offscreen_test(runtime.driver_library()))
+            throw amd::NoDeviceError("This Radeon could not read the test word.");
+        if (checked) *checked = std::move(adapter);
+        return true;
+    } catch (const std::exception& error) {
+        // No command or model was consumed. Only this pre-ready probe may
+        // signal the broker to select the next available device worker.
+        std::fprintf(stderr,"AMD HIP unavailable: %s\n",error.what());
+        return false;
+    }
+}
+#else
 bool probe() { Context device(Engine::supports_fp16); return true; }
+#endif
+#ifndef OKUREAD_INSTALLED_LAYOUT
 winrt::com_ptr<IDXGIAdapter3> adapter_for(const DeviceInfo& info) {
     winrt::com_ptr<IDXGIFactory4> factory;
     winrt::check_hresult(CreateDXGIFactory1(__uuidof(IDXGIFactory4),factory.put_void()));
@@ -113,6 +154,7 @@ winrt::com_ptr<IDXGIAdapter3> adapter_for(const DeviceInfo& info) {
                                                    __uuidof(IDXGIAdapter3),adapter.put_void()));
     return adapter;
 }
+#endif
 
 // Query process usage, including allocator pools retained after a read.
 // Unavailable accounting disallows residency, never a one-shot read.
@@ -127,7 +169,12 @@ bool can_retain(OcrPipeline& pipeline, const Commands& commands) noexcept {
 struct Runtime {
     OcrPipeline pipeline;
     WinCapturer capture;
+#ifdef OKUREAD_USE_AMD
+    Runtime(const OcrPipelineConfig& config, amd::Selection checked, OcrPipeline::ModelReads reads)
+        : pipeline(config, std::move(checked), std::move(reads)), capture(pipeline.context()) {}
+#else
     explicit Runtime(const OcrPipelineConfig& config) : pipeline(config), capture(pipeline.context()) {}
+#endif
     void release_capture() noexcept { capture.release_cached_storage(); }
 };
 #endif
@@ -197,7 +244,18 @@ int serve(const Screens& screens) {
 #if defined(OKUREAD_USE_CPU) && !defined(OKUREAD_INSTALLED_LAYOUT)
     if (!screens.fixture)
 #endif
+#ifdef OKUREAD_USE_AMD
+    // The initial probe can serve the first request. Keep only the HIP DLL
+    // across model releases. Repeated DLL unloads can accumulate driver
+    // memory until process exit, even after all our GPU objects are gone.
+    amd::Runtime::Library hip_library;
+    std::optional<amd::Selection> checked{std::in_place};
+    if (!probe(&*checked)) return accelerator::unavailable;
+    hip_library=checked->selected().runtime.driver_library();
+    const auto verified_luid=checked->selected().runtime.info().luid;
+#else
     if (!probe()) return accelerator::unavailable;
+#endif
     Channel channel;
     Commands commands;
     CommandReader input(commands);
@@ -219,6 +277,10 @@ int serve(const Screens& screens) {
                 commands.reconfigure=false;
                 if (runtime && !can_retain(runtime->pipeline,commands)) runtime.reset();
                 const auto token=commands.residency_token;
+#ifdef OKUREAD_USE_AMD
+                // A release request can arrive before the first model load.
+                if (token.request && !commands.keep) checked.reset();
+#endif
                 if (!token.session && token.request) {
 #ifdef OKUREAD_USE_CPU
                     const ipc::ResidencyState state{runtime?private_bytes():0,0,commands.keep_memory.load()};
@@ -255,7 +317,20 @@ int serve(const Screens& screens) {
                 if (screens.serial) config.threads=1;
 #endif
                 failure=preparation_failure;
+#ifdef OKUREAD_USE_AMD
+                // Revalidate after eviction. Do not silently select another
+                // adapter or decline a command already accepted by ORP3.
+                std::future<OcrPipeline::ModelReads> reloading;
+                if (!checked) reloading=OcrPipeline::ModelReads::during_probe(config);
+                auto adapter=checked ? std::move(*checked) : amd::Session::probe(hip_library);
+                checked.reset();
+                if (adapter.selected().runtime.info().luid!=verified_luid)
+                    throw amd::NoDeviceError("The verified AMD adapter changed.");
+                auto inputs=reloading.valid() ? reloading.get() : OcrPipeline::ModelReads(config);
+                runtime=std::make_unique<Runtime>(config,std::move(adapter),std::move(inputs));
+#else
                 runtime=std::make_unique<Runtime>(config);
+#endif
             }
 #ifndef OKUREAD_USE_CPU
             runtime->pipeline.set_budget(commands.budget_mib.load());
@@ -308,6 +383,11 @@ int serve(const Screens& screens) {
                 const auto start=Clock::now();
                 WinCaptureTiming copy{};
                 const auto pixels=screens.read(*runtime,monitor,copy,cancelled);
+#ifdef OKUREAD_USE_AMD
+                // The independent D3D12 buffer is complete. Drop the shared
+                // capture texture before reading this or the next monitor.
+                runtime->release_capture();
+#endif
                 timing.milliseconds[ipc::WorkerTiming::capture]+=elapsed(start);
 #ifdef OKUREAD_USE_CPU
                 metrics.copy_bytes+=copy.bytes;
@@ -351,7 +431,12 @@ int serve(const Screens& screens) {
             if (command.parameter&1U) channel.send(ipc::Kind::metrics,timing.encode_for(token));
             channel.send(ipc::Kind::result,result);
             continue;
-#ifndef OKUREAD_USE_CPU
+#ifdef OKUREAD_USE_AMD
+        } catch (const amd::ModelVerificationError&) {
+            failure=worker_message::model_changed;
+        } catch (const amd::NoDeviceError&) {
+            failure=worker_message::gpu_unavailable;
+#elif !defined(OKUREAD_USE_CPU)
         } catch (const directml::ModelVerificationError&) {
             failure=worker_message::model_changed;
 #endif
@@ -409,9 +494,9 @@ int serve(const Screens& screens) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-#ifdef OKUREAD_USE_CPU
+#if defined(OKUREAD_USE_CPU) || defined(OKUREAD_USE_AMD)
         if(argc==2 && std::wstring_view(argv[1])==L"--offscreen-self-test")
-            return offscreen_cpu_test()?0:1;
+            return offscreen_test()?0:1;
 #endif
         if(argc==2 && std::wstring_view(argv[1])==L"--probe") {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);

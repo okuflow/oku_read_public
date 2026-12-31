@@ -26,6 +26,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -182,6 +183,89 @@ void test_cancelled_batch(const Context& ctx) {
     } catch (const Cancel&) {
         check(mark->GetCompletedValue() == 1, "cancellation drains queued input before releasing buffers");
     }
+}
+
+void test_storage_group(const Context& ctx) {
+    const std::array<std::uint64_t, 2> invalid{16, 0};
+    check(ctx.try_create_storage_group(invalid).empty(), "a failed reservation returns no partial group");
+    // Cross the 64 KiB placement boundary and overwrite both ends of
+    // the middle buffer. Neither neighbour may change.
+    constexpr std::array<std::uint64_t, 3> sizes{4, 65540, 16};
+    auto buffers = ctx.try_create_storage_group(sizes);
+    check(buffers.size() == sizes.size(), "create three placed D3D12 buffers");
+    if (buffers.size() != sizes.size()) return;
+    constexpr std::array<std::uint32_t, 4> values{3, 7, 11, 15};
+    buffers[0].upload(&values[0], sizeof(values[0]));
+    buffers[2].upload(&values[3], sizeof(values[3]));
+    buffers[1].upload(&values[1], sizeof(values[1]));
+    buffers[1].upload(&values[2], sizeof(values[2]), 65536);
+    std::array<std::uint32_t, 4> result{};
+    buffers[0].download(&result[0], sizeof(result[0]));
+    buffers[2].download(&result[3], sizeof(result[3]));
+    auto survivor = std::move(buffers[1]);
+    buffers.clear();
+    survivor.download(&result[1], sizeof(result[1]));
+    survivor.download(&result[2], sizeof(result[2]), 65536);
+    check(result == values, "placed storage is disjoint and outlives its neighbours");
+}
+
+void test_recognizer_readback(const Context& ctx) {
+    using namespace okuread::gpu_ocr;
+    OcrKernels kernels(ctx);
+    // Two rows, two steps, four classes. The first row has four padding floats.
+    const std::array<float, 20> first{0, .75f, 0, .25f,  .5f, .5f, 0, 0,  2, 2, 2, 2,
+                                      0, 0, .875f, .125f,  0, 0, 0, 1};
+    const std::array<float, 8> last{0, 1, 0, 0,  .625f, 0, 0, .375f};
+    // Follow a small proposal tile with the larger detector tile. Both
+    // passes fit the first allocation, including their compact GPU output.
+    std::array<float, 64> map;
+    map.fill(0.75f);
+    const auto heat = ctx.create_storage_buffer(sizeof(map));
+    heat.upload(map.data(), sizeof(map));
+    DetectScratch detection;
+    detection.reserve_pixels = static_cast<std::uint32_t>(map.size());
+    const std::array<DetectPostJob, 1> small{{{&heat, 4, 4, 4, 4}}};
+    const std::array<DetectPostJob, 1> large{{{&heat, 8, 8, 8, 8}}};
+    check(kernels.propose_batch(small, 0.1f, 16, &detection).at(0).boxes.size() == 1, "first tile");
+    auto* const labels = detection.labels.handle();
+    auto* const components = detection.components.handle();
+    check(kernels.propose_batch(large, 0.1f, 16, &detection).at(0).boxes.size() == 1, "larger tile");
+    check(labels == detection.labels.handle() && components == detection.components.handle(),
+          "both tile sizes reuse the reserved storage");
+
+    auto probabilities = std::move(detection.components);
+    ArgmaxScratch scratch;
+    scratch.packed = std::move(detection.quads.at(0));
+    auto* const compact = scratch.packed.handle();
+    probabilities.upload(first.data(), sizeof(first));
+    ArgmaxReadback group(scratch, 3, 2, 4);
+    const auto early = kernels.append_argmax(group, probabilities, 2, 12);
+    check(early.ids.empty() && early.scores.empty() && early.space_scores.empty(), "no partial CTC results");
+    // Reuse the original GPU buffer immediately, as the next inference does.
+    probabilities.upload(last.data(), sizeof(last));
+    const auto all = kernels.append_argmax(group, probabilities, 1);
+    check(scratch.packed.handle() == compact, "CTC reuses the detector's mapped output");
+    check(all.ids == std::vector<int>{1, 0, 2, 3, 1, 0}, "grouped CTC preserves row order, ties and partial tail");
+    check(all.scores == std::vector<float>{.75f, .5f, .875f, 1, 1, .625f}, "grouped CTC winner scores");
+    check(all.space_scores == std::vector<float>{.25f, 0, .125f, 1, 0, .375f}, "grouped CTC space scores");
+    try {
+        (void)kernels.append_argmax(group, probabilities, 1);
+        check(false, "reject rows beyond the group");
+    } catch (const std::invalid_argument&) {}
+
+    winrt::com_ptr<ID3D12Fence> mark;
+    winrt::check_hresult(ctx.device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), mark.put_void()));
+    struct Cancel {};
+    try {
+        ArgmaxReadback interrupted(scratch, 4, 2, 4);
+        (void)kernels.append_argmax(interrupted, probabilities, 1);
+        winrt::check_hresult(ctx.queue()->Signal(mark.get(), 1));
+        throw Cancel{};
+    } catch (const Cancel&) {
+        check(mark->GetCompletedValue() == 1, "cancel drains unfinished CTC group before reusing scratch");
+    }
+    check(kernels.decode_argmax(probabilities, 1, 2, 4, 0, &scratch).ids == std::vector<int>{1, 0},
+          "a new read ignores rows from the cancelled group");
 }
 
 void test_ocr_kernels(const Context& ctx) {
@@ -459,6 +543,8 @@ int main() {
         // 3. Fail-closed negative guards.
         test_negative_guards(ctx, d3d.device.get());
         test_cancelled_batch(ctx);
+        test_storage_group(ctx);
+        test_recognizer_readback(ctx);
         test_ocr_kernels(ctx);
 
         ctx.wait_idle();

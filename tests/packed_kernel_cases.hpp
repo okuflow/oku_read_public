@@ -12,6 +12,64 @@
 #include <string>
 #include <vector>
 
+// Compare every 4x4 mask with an eight-neighbour flood fill. A gap of
+// one pixel separates the masks. Each can have at most four components,
+// so 2,048 masks fit the 8,192-box proposal buffer even in the worst case.
+template <class Context, class Check>
+void check_component_links(const Context& ctx, const okuread::gpu_ocr::OcrKernels& kernels,
+                           const Check& check, const std::string& tag) {
+    using namespace okuread::gpu_ocr;
+    constexpr int side = 4, bits = side * side, pitch = side + 1;
+    constexpr int columns = 64, rows = 32, per_map = columns * rows;
+    constexpr int width = columns * pitch - 1, height = rows * pitch - 1;
+    std::vector<float> map(width * height);
+    const auto buffer = ctx.create_storage_buffer(map.size() * sizeof(float));
+    const std::array<DetectPostJob, 1> jobs{{{&buffer, width, height, width, height}}};
+    DetectScratch scratch;
+    const auto key = [](const Rect& r) { return std::array{r.x, r.y, r.width, r.height}; };
+
+    const auto fill = [&](int mask, int x, int y, std::vector<Rect>& expected) {
+        for (int first = 0; first < bits; ++first) {
+            if (!(mask & (1 << first))) continue;
+            std::array<int, bits> queue{first};
+            mask &= ~(1 << first);
+            int left = side, right = 0, top = side, bottom = 0;
+            for (int i = 0, end = 1; i < end; ++i) {
+                const int u = queue[i] % side, v = queue[i] / side;
+                map[(y + v) * width + x + u] = 0.75f;
+                left = std::min(left, u);
+                right = std::max(right, u);
+                top = std::min(top, v);
+                bottom = std::max(bottom, v);
+                for (int j = 0; j < bits; ++j) {
+                    if ((mask & (1 << j)) && std::abs(j % side - u) <= 1 && std::abs(j / side - v) <= 1) {
+                        mask &= ~(1 << j);
+                        queue[end++] = j;
+                    }
+                }
+            }
+            expected.push_back({x + left, y + top, right - left + 1, bottom - top + 1});
+        }
+    };
+
+    for (int base = 0; base < (1 << bits); base += per_map) {
+        std::fill(map.begin(), map.end(), 0.1f); // exactly at the threshold
+        std::vector<Rect> expected;
+        for (int slot = 0; slot < per_map; ++slot)
+            fill(base + slot, (slot % columns) * pitch, (slot / columns) * pitch, expected);
+        buffer.upload(map.data(), map.size() * sizeof(float));
+        auto parts = kernels.propose_batch(jobs, 0.1f, 8192, &scratch).at(0);
+        std::ranges::sort(expected, {}, key);
+        std::ranges::sort(parts.boxes, {}, key);
+        check(!parts.overflow && !parts.invalid_probability && std::ranges::equal(expected, parts.boxes, {}, key, key),
+              tag + ": component boxes for 4x4 masks starting at " + std::to_string(base));
+    }
+    std::fill(map.begin(), map.end(), 0.0f);
+    buffer.upload(map.data(), map.size() * sizeof(float));
+    check(kernels.propose_batch(jobs, 0.1f, 8192, &scratch).at(0).boxes.empty(),
+          tag + ": reusing component storage on an empty map returns no stale roots");
+}
+
 template <class Context, class Check>
 void packed_kernel_cases(const Context& ctx, const okuread::gpu_ocr::OcrKernels& kernels, const Check& check,
                          const std::string& tag) {
@@ -147,6 +205,24 @@ void packed_kernel_cases(const Context& ctx, const okuread::gpu_ocr::OcrKernels&
     check(matches, tag + ": patches of a sheet match tiles of their own");
     check(untouched, tag + ": a sheet stays clear between its patches");
     check(repeats, tag + ": a patch repeats the edge of its region");
+
+    // The GPU scans classes 128 apart, then merges the lane winners.
+    // Keep the lowest class both within one lane and across lanes, even
+    // if the later class has the lower lane number.
+    constexpr int classes = 18710;
+    Floats probabilities(3 * classes, 0.0f);
+    probabilities[0] = -0.0f;
+    probabilities[classes + 103] = probabilities[classes + 103 + 128] = 0.5f;
+    probabilities[2 * classes + 127] = probabilities[2 * classes + 129] = 0.375f;
+    probabilities.back() = 0.25f;
+    const auto tensor = ctx.create_storage_buffer(probabilities.size() * sizeof(float));
+    tensor.upload(probabilities.data(), probabilities.size() * sizeof(float));
+    const auto best = kernels.decode_argmax(tensor, 1, 3, classes);
+    check(best.ids == std::vector<int>{0, 103, 127} && best.scores == Floats{0.0f, 0.5f, 0.375f} &&
+              best.space_scores == Floats{0.0f, 0.0f, 0.25f},
+          tag + ": CTC keeps the first tied class and the space probability");
+
+    check_component_links(ctx, kernels, check, tag);
 
     // Proposals keep faint and tiny regions, join diagonal neighbours and
     // leave out regions beyond the content.
