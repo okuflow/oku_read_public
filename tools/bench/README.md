@@ -348,12 +348,13 @@ Use `--suite inverted` to extend the three isolated phrases beyond 90
 degrees. Each is rendered at ±95, ±110, ±135, ±160 and 180 degrees.
 The score is exact document text on the 27 images.
 
-Use `--suite slanted-lines` for 50 images with several lines on one tilted
+Use `--suite slanted-lines` for 53 images with several lines on one tilted
 card or page. The other rotation suites turn one line at a time, so they
 cannot show two neighbouring lines being joined. The set holds 24 short
 notes in plain and rainbow ink, ten long pages, three posters with mixed
 type sizes and four steep signs. Five more repeat a word on every line, and
-four stack long single words. Every group except the steep signs has
+four stack long single words. Three terminal views show timestamps and
+paths at 0° and ±18° beneath a horizontal heading. Every group except the steep signs has
 upright controls with the same words. The report counts how many tilted
 lines stay in one piece. The re-render benchmark accepts this suite too.
 

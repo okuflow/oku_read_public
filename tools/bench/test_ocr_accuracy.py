@@ -492,11 +492,17 @@ class Protocol(unittest.TestCase):
 
     def test_tilted_blocks_and_upright_controls(self):
         cases = list(suite('slanted-lines'))
-        self.assertEqual(len(cases), 50)
-        self.assertEqual(len({c.name for c in cases}), 50)
+        self.assertEqual(len(cases), 53)
+        self.assertEqual(len({c.name for c in cases}), 53)
         self.assertEqual(fixtures(cases)[1], fixtures(list(suite('slanted-lines', renderer=True)))[1])
-        self.assertEqual(sum(len(c.panels) for c in cases), 161)
+        self.assertEqual(sum(len(c.panels) for c in cases), 175)
         keyed = {c.name: c for c in cases}
+        for angle in ('-18', '18'):
+            turned = keyed['terminal_' + angle]
+            upright = keyed['terminal_0']
+            self.assertEqual(turned.reference, upright.reference)
+            self.assertEqual(turned.ink_mask.crop((0, 0, 960, 64)), upright.ink_mask.crop((0, 0, 960, 64)))
+            self.assertNotEqual(turned.ink_mask, upright.ink_mask)
         for case in cases:
             upright = case.name.endswith('_0')
             self.assertEqual(case.panels, () if upright else tuple(case.reference.splitlines()))

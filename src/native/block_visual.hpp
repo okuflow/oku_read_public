@@ -81,8 +81,8 @@ struct BlockVisual : OwnedReadingBlock
         ink = 0;
         covered_words.store(0, std::memory_order_relaxed);
     }
-    // Writes only this line's word boxes in bitmap; validated source words do
-    // not overlap, so distinct lines write distinct memory.
+    // Only disjoint word boxes enter parallel raster jobs. Interleaved
+    // tilted words use the serial path and own just their projected pixels.
     unsigned draw_line(std::size_t index, HFONT font, RasterPalette palette, RasterWorkspace &scratch,
                        const std::atomic<bool> *revoked = nullptr, const GlyphFontSet *weight_fonts = nullptr)
     {
@@ -122,14 +122,19 @@ struct BlockVisual : OwnedReadingBlock
         auto &canvas = scratch.acquire_line(local.width, local.height);
         const auto line_ink = rasterize_line(line, appearance, text_only, palette, font, canvas, scratch, revoked, weight_fonts, cover, &covered_words, source.lines);
         const auto copy_began = RasterProfile::now();
-        // Copy original word boxes only; a line's transparent gap must
-        // never erase another line in an interleaved paragraph.
+        // Copy neither transparent corners nor opaque paper across another
+        // tilted row. Its ink may already be in this same bitmap.
         for (const auto &word : line.words)
             for (int y = word.box.y; y < word.box.bottom(); ++y)
+            {
+                const auto [left, right] = projected_tilt(word) ? tilted_span(word, y - word.box.y)
+                                                                : std::pair{0, word.box.width};
+                if (left >= right) continue;
                 std::copy_n(canvas.pixels + static_cast<std::size_t>(y - local.y) * canvas.width +
-                                word.box.x - local.x,
-                            word.box.width,
-                            bitmap.pixels + static_cast<std::size_t>(y - b.y) * b.width + word.box.x - b.x);
+                                word.box.x - local.x + left,
+                            right - left,
+                            bitmap.pixels + static_cast<std::size_t>(y - b.y) * b.width + word.box.x - b.x + left);
+            }
         RasterProfile::get().add(RasterProfile::copy, copy_began);
         return line_ink;
     }
@@ -169,7 +174,9 @@ struct BlockVisual : OwnedReadingBlock
             word.ink_cover->each_masked_if(
                 [&](unsigned mx, unsigned my) {
                     const int x = r.x + static_cast<int>(mx), y = r.y + static_cast<int>(my);
-                    return !inside(word.box, x, y) && inside(b, x, y) &&
+                    // The projected copy skipped its corners. Restore any
+                    // measured cover there if no other word owns the pixel.
+                    return (projected_tilt(word) || !inside(word.box, x, y)) && inside(b, x, y) &&
                            std::none_of(others.begin(), others.end(), [&](SourceBox o) { return inside(o, x, y); });
                 },
                 [&](unsigned mx, unsigned my, std::uint32_t fill) {

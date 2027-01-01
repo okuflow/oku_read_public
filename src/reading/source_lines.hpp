@@ -1,5 +1,5 @@
 #pragma once
-#include "source_line.hpp"
+#include "source_overlap.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -47,7 +47,7 @@ struct SourceLines
                     for (const auto &other : lines[j].words)
                     {
                         const auto &c = other.box;
-                        if (a.box.x < c.right() && c.x < a.box.right() && a.box.y < c.bottom() && c.y < a.box.bottom())
+                        if (source_boxes_overlap(a.box, c) && !separate_tilted_words(a, other))
                             throw std::runtime_error("Overlapping native source words.");
                     }
             }

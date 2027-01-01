@@ -8,12 +8,13 @@
 // Allowlist: version, Windows version and build, GPU model names, dedicated
 // memory and driver versions, display sizes, aspect ratios, rotation, Windows
 // display scaling and refresh rates, Windows text size and contrast, OkuRead
-// settings, fixed status and failure categories and numeric read timing.
+// settings, engine selection, fixed failure categories, timings and aggregate word counts.
 // There is no field for recognized text, window titles, logs, file paths,
 // account names or hardware identifiers. Adapter LUIDs match displays and
 // worker selections to GPU models locally. The person fills in zoom by hand.
 #include "native_workflow.hpp"
-#include "accelerator.hpp"
+#include "report_consent.hpp"
+#include "report_read.hpp"
 #include "ui_settings.hpp"
 #include <algorithm>
 #include <array>
@@ -36,10 +37,10 @@ struct Application;
 
 namespace issue_report
 {
-inline constexpr std::wstring_view new_issue_url = L"https://github.com/Cem-Kaya/oku_read_public/issues/new";
+inline constexpr auto new_issue_url = report_url_prefix;
 // GitHub refuses much longer request lines. Whole display and GPU lines are
 // left out to fit; a value is never cut short.
-inline constexpr std::size_t maximum_url_length = 8000;
+inline constexpr std::size_t maximum_url_length = report_url_limit;
 inline constexpr std::size_t maximum_gpus = 16, maximum_displays = 32;
 inline constexpr std::uint32_t nvidia_vendor = 0x10de;
 
@@ -62,13 +63,9 @@ struct DisplayInfo
     bool primary{};
     std::vector<std::uint64_t> source_adapters; // LUIDs of the GPUs that show it; empty when unknown.
 };
-// Numeric telemetry the reader already reports for the last read.
-struct LastRead
+struct WordCounts
 {
-    unsigned monitors{}, hybrid_monitors{}, capture_failure_stage{};
-    std::uint32_t capture_hresult{};
-    std::uint64_t ocr_us{}, total_us{};
-    std::vector<std::uint64_t> adapters;
+    unsigned recognized{}, uncertain{}, document{}, drawable{}, projected{}, approximate{}, with_cover{};
 };
 enum class DrawingStyle : std::uint8_t
 {
@@ -79,8 +76,8 @@ enum class DrawingStyle : std::uint8_t
 struct Diagnostics
 {
     std::wstring app_version;
-    bool installed_build{};
-    prototype::accelerator::Backend backend{};
+    bool installed_build{}, portable_build{};
+    std::optional<unsigned> probed;
     unsigned windows_major{}, windows_minor{}, windows_build{}, windows_revision{};
     std::wstring windows_release; // For example 24H2.
     std::wstring architecture;
@@ -97,7 +94,10 @@ struct Diagnostics
     prototype::WorkflowState state{prototype::WorkflowState::closed};
     std::optional<prototype::WorkflowFailure> failure;
     bool text_found{}, drawing_failed{}, reader_lost{};
-    std::optional<LastRead> last_read;
+    std::optional<native_app::ReportRead> last_read;
+    std::uint64_t total_us{};
+    bool earlier_snapshot{};
+    std::optional<WordCounts> words;
     DrawingStyle drawing{DrawingStyle::source_colors};
     unsigned raster_workers{};
 };
@@ -245,13 +245,17 @@ inline void append_code_point(std::wstring &out, char32_t c)
 
 // LUIDs are local join keys only. A hybrid machine may have several discrete
 // GPUs. Match the worker's actual selection and never infer it from vendor or order.
-[[nodiscard]] inline std::wstring reader_gpus(const Diagnostics &d)
+[[nodiscard]] inline std::wstring reader_gpus(const Diagnostics &d, std::size_t gpus_listed = maximum_gpus)
 {
-    if (!d.last_read || d.last_read->adapters.empty())
+    if (d.last_read && d.last_read->selection.selected == prototype::accelerator::Backend::cpu)
+        return L"none (CPU)";
+    if (!d.last_read || !d.last_read->timing || !d.last_read->timing->frame_adapter_count)
         return L"unknown";
     std::wstring result;
-    for (const auto id : d.last_read->adapters)
+    const auto &timing = *d.last_read->timing;
+    for (unsigned i = 0; i < timing.frame_adapter_count; ++i)
     {
+        const auto id = timing.frame_adapters[i];
         if (!result.empty())
             result += L", ";
         const auto match = std::find_if(d.gpus.begin(), d.gpus.end(), [id](const auto &gpu) {
@@ -260,8 +264,13 @@ inline void append_code_point(std::wstring &out, char32_t c)
         if (match == d.gpus.end())
             result += L"unknown";
         else
-            result += L"GPU " + number(static_cast<std::size_t>(match - d.gpus.begin()) + 1) +
-                      L" (" + clean_value(match->name) + L")";
+        {
+            const auto index = static_cast<std::size_t>(match - d.gpus.begin());
+            // Dropping a long GPU line must also remove its name here.
+            result += L"GPU " + number(index + 1);
+            if (index < gpus_listed)
+                result += L" (" + clean_value(match->name) + L")";
+        }
     }
     return result;
 }
@@ -368,13 +377,34 @@ template <std::size_t N>
     if (d.reader_lost)
         text += L"; link to the reader lost";
     text += L"\n";
-    if (d.last_read)
+    if (d.earlier_snapshot)
+        text += L"The retained text is from an earlier read.\n";
+    else if (d.words)
     {
-        const auto &timing = *d.last_read;
-        text += L"Last read with timing: " + number(timing.monitors) + L" monitors, " + number(timing.hybrid_monitors) +
-                L" read across GPUs, OCR " + number((timing.ocr_us + 500) / 1000) + L" ms";
-        if (timing.total_us)
-            text += L", total " + number((timing.total_us + 500) / 1000) + L" ms";
+        const auto &w = *d.words;
+        text += L"Word counts: recognized " + number(w.recognized) + L", uncertain " + number(w.uncertain) +
+                L", reading document " + number(w.document) + L", eligible to draw " + number(w.drawable) +
+                L", projected " + number(w.projected) + L", approximate " + number(w.approximate) +
+                L", with cover masks " + number(w.with_cover) + L"\n";
+    }
+    if (d.last_read && d.last_read->timing)
+    {
+        const auto &timing = *d.last_read->timing;
+        using T = prototype::ipc::WorkerTiming;
+        const auto ms = [&](T::Phase phase) {
+            // A failed capture can send a partial packet. Its default zeros
+            // don't tell us how long stages that never ran would have taken.
+            const auto duration = timing.milliseconds[phase];
+            if (timing.capture_failure_stage && duration == 0)
+                return std::wstring(L"n/a");
+            return number(static_cast<std::uint64_t>(duration + 0.5));
+        };
+        text += L"Last read with timing: " + number(timing.monitors) +
+                (timing.monitors == 1 ? L" monitor, " : L" monitors, ") + number(timing.hybrid_monitors) +
+                L" read across GPUs, OCR ";
+        text += timing.capture_failure_stage && !timing.milliseconds[T::ocr] ? L"timing unavailable" : ms(T::ocr) + L" ms";
+        if (d.total_us)
+            text += L", total " + number((d.total_us + 500) / 1000) + L" ms";
         if (timing.capture_failure_stage)
         {
             const auto stage = timing.capture_failure_stage - 1;
@@ -382,7 +412,70 @@ template <std::size_t N>
                     std::wstring(stage < capture_stages.size() ? capture_stages[stage] : L"unknown stage") + L", " +
                     hresult_text(timing.capture_hresult);
         }
+        text += L"\nWorker timing (ms): models " + ms(T::models) + L", capture " + ms(T::capture) +
+                L", copy " + ms(T::capture_copy) + L", first frame " + ms(T::capture_first_frame) +
+                L"\nWorker counters: detector " + number(timing.detector_calls) +
+                L", recognizer " + number(timing.recognizer_calls);
         text += L"\n";
+    }
+    return text;
+}
+[[nodiscard]] inline std::wstring engine_name(unsigned id)
+{
+    return id < prototype::ocr_engine_count ? prototype::ocr_engine_labels[id] : L"unknown";
+}
+[[nodiscard]] inline std::wstring engine_lines(const Diagnostics &d)
+{
+    using Selection = native_app::WorkerSelection;
+    using Outcome = Selection::Outcome;
+    static_assert(Selection::count == prototype::ocr_engine_count);
+    std::wstring text = L"Current engine setting: " + engine_name(static_cast<unsigned>(d.settings.ocr_engine)) + L"\n";
+    if (d.probed)
+    {
+        std::wstring engines;
+        for (const auto choice : prototype::ocr_engine_order)
+        {
+            const auto id = static_cast<unsigned>(choice);
+            if (!id || !(*d.probed & (1U << id)))
+                continue;
+            if (!engines.empty())
+                engines += L", ";
+            engines += engine_name(id);
+        }
+        text += L"Passed startup probes: " + (!*d.probed ? std::wstring(L"checking") : engines.empty() ? L"none" : engines) + L"\n";
+    }
+    if (!d.last_read)
+        return text;
+    const auto &read = *d.last_read;
+    const auto id = static_cast<unsigned>(read.selection.selected);
+    text += L"Read request: " + engine_name(read.preferred);
+    if (id)
+    {
+        text += L", selected " + engine_name(id);
+        if (read.preferred && read.preferred != id)
+            text += L" (fallback)";
+        if (read.reused_worker)
+            text += L", reused worker";
+    }
+    if (read.dispatched)
+        text += L", extra models requested " + std::wstring(on_off(read.extra_models));
+    else
+        text += L", read not dispatched";
+    text += L"\n";
+    for (const auto choice : prototype::ocr_engine_order)
+    {
+        const auto candidate = static_cast<unsigned>(choice);
+        std::wstring_view reason;
+        switch (read.selection.outcomes[candidate])
+        {
+        case Outcome::driver_missing: reason = L"required driver not found"; break;
+        case Outcome::worker_missing: reason = L"worker file not found"; break;
+        case Outcome::declined: reason = L"worker declined startup"; break;
+        case Outcome::previous_fault: reason = L"skipped after an earlier fault"; break;
+        case Outcome::starting: reason = L"startup did not finish"; break;
+        default: continue;
+        }
+        text += engine_name(candidate) + L": " + std::wstring(reason) + L"\n";
     }
     return text;
 }
@@ -422,9 +515,10 @@ template <std::size_t N>
     gpus_listed = std::min(gpus_listed, d.gpus.size());
     displays_listed = std::min(displays_listed, d.displays.size());
     std::wstring text = L"OkuRead " + (d.app_version.empty() ? std::wstring(L"version unknown") : clean_value(d.app_version)) +
-                        (d.installed_build ? L", installed build\n" : L", development build\n");
+                        (d.portable_build ? L", portable build\n" : d.installed_build ? L", installed build\n" : L", development build\n");
     text += windows_line(d) + L"\n";
     text += status_lines(d);
+    text += engine_lines(d);
     text += settings_lines(d);
     for (std::size_t i = 0; i < gpus_listed; ++i)
         text += gpu_line(d, i) + L"\n";
@@ -450,10 +544,11 @@ template <std::size_t N>
         const auto width = static_cast<unsigned>(right - left), height = static_cast<unsigned>(bottom - top);
         text += L"Desktop span: " + number(width) + L"x" + number(height) + L", " + aspect_ratio(width, height) + L"\n";
     }
-    const auto backend = prototype::accelerator::diagnostic(d.backend);
+    const auto backend = d.last_read ? prototype::accelerator::diagnostic(d.last_read->selection.selected) : std::wstring_view{};
     if (backend.empty()) text += L"OCR path: no backend selected\n";
+    else if (!d.last_read->dispatched) text += L"OCR path: read not dispatched\n";
     else text += L"OCR path: Windows Graphics Capture, D3D11, " + std::wstring(backend) + L"\n";
-    text += L"OCR GPU selection: " + reader_gpus(d);
+    text += L"OCR GPU selection: " + reader_gpus(d, gpus_listed);
     return text;
 }
 
@@ -471,7 +566,7 @@ template <std::size_t N>
         L"**Delete this line while editing to show you have reviewed this draft. Everything you submit is public, "
         L"including the details below and any image you paste.**\n\n"
         L"GitHub creates the issue only when you submit it.\n\n"
-        L"### What happened?\n\n\n"
+        L"### What happened?\nWas text missing, incorrect, distorted or in the wrong place? Did Read document have the same problem?\n\n"
         L"### What did you expect to happen?\n\n\n"
         L"### Steps to reproduce\n1. \n2. \n3. \n\n"
         L"### How often does it happen?\nEvery time, sometimes or once?\n\n"

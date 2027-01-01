@@ -672,6 +672,9 @@ struct Runtime {
         h.capture_changed=[this]{capture_changed();};
         // Report an issue (decision 0027). The real runtime only: a private
         // desktop or fixture never reaches a capture.
+        h.report_read=[this](okuread::RequestToken token){
+            return broker ? broker->report_read(token) : std::nullopt;
+        };
         h.report_barrier=[this]{
             if(config.isolated)return false;
             // Drain the previous publication. The capture module then performs

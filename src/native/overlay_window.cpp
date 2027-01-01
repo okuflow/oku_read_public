@@ -79,7 +79,7 @@ void Application::close_overlay(bool quit)
         Guard(bool &flag) : value(flag) { value = true; }
         ~Guard() { value = false; }
     } guard{closing_overlay};
-    last_read_request = 0;
+    last_read_token = {};
     if (report_dialog)
         EndDialog(report_dialog, IDCANCEL);
     if (hooks.stop_activation)
@@ -149,7 +149,7 @@ bool Application::leave_virtual_desktop()
         return false;
     desktop_controls_visible = !controls_minimized && (IsWindowVisible(root) || workflow.overlay_open());
     desktop_changing = true;
-    last_read_request = 0;
+    last_read_token = {};
     if (report_dialog)
         EndDialog(report_dialog, IDCANCEL);
     desktop_manual_refresh = false;

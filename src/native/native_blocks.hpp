@@ -197,6 +197,24 @@ struct BlockTarget : OwnedReadingBlock
             {
                 const auto box = k < block.targets.size() ? block.targets[k] : word.box;
                 ++k;
+                if (projected_tilt(word))
+                {
+                    // The corners of this box can belong to a different
+                    // paragraph. Use the same pixel centres as the drawing.
+                    const auto first = boxes.size();
+                    for (int y = 0; y < word.box.height; ++y)
+                    {
+                        const auto [left, right] = tilted_span(word, y);
+                        if (left >= right) continue;
+                        const LONG x = word.box.x - b.x, top = word.box.y - b.y + y;
+                        if (boxes.size() > first && boxes.back().left == x + left &&
+                            boxes.back().right == x + right && boxes.back().bottom == top)
+                            ++boxes.back().bottom;
+                        else
+                            boxes.push_back({x + left, top, x + right, top + 1});
+                    }
+                    if (boxes.size() != first) continue;
+                }
                 boxes.push_back({box.x - b.x, box.y - b.y, static_cast<LONG>(box.right() - b.x),
                                  static_cast<LONG>(box.bottom() - b.y)});
             }

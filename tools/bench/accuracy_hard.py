@@ -140,3 +140,22 @@ def slanted_lines():
     long_words = [(line, 'segoeuib.ttf', 24) for line in ('International', 'Administrative', 'Transportation')]
     for degrees in (0, 25, 40, -45):
         yield tilted(f'long_{degrees}', 'slanted_long_words', long_words, degrees, size=(336, 336))
+
+    # Neighbouring timestamps and long paths share upright bounds. The
+    # horizontal viewer heading must keep its own direction on the same page.
+    log = ('[08:14:21] Checking local files',
+           '[08:14:22] Building search index',
+           '[08:14:23] Writing output files',
+           '[08:14:24] /srv/archive/catalog',
+           '[08:14:25] /srv/archive/summary',
+           '[08:14:26] Backup complete')
+    heading = 'Activity viewer'
+    for degrees in (0, -18, 18):
+        card = tilted(f'terminal_{degrees}', 'slanted_terminal', [(s, 'consola.ttf', 36) for s in log],
+                      degrees, size=(960, 720), pitch=1.18, centred=False,
+                      ink='#dfeaff', paper='#282f48', desk='#171a20')
+        for layer, colour in ((card.image, '#ffffff'), (card.ink_mask, 255)):
+            ImageDraw.Draw(layer).text((24, 18), heading, font=face('segoeui.ttf', 26), fill=colour)
+        lines = (heading, *log)
+        yield Case(card.name, card.group, card.image, '\n'.join(lines), ink_mask=card.ink_mask,
+                   panels=lines if degrees else (), ink_regions=((0, 0, 960, 64), (0, 64, 960, 656)))

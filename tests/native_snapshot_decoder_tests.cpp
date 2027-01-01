@@ -490,6 +490,48 @@ int main() {
         check(duplicate.coverage.displayed_words==1 && duplicate.coverage.overlap_words==1,
               "duplicate words are not rescued by the fringe rule");
     }
+    { // Parallel rows have interleaved upright bounds but separate ink.
+        using namespace okuread::reading_fixture;
+        WordSpec upper,lower;
+        upper.utf8="Catalog";
+        upper.quad={60,40,240,100,232,124,52,64};
+        lower.utf8="Reports";
+        lower.line=1;
+        lower.quad={48,76,228,136,220,160,40,100};
+        const auto snapshot=decode_ok(payload({upper,lower},{-640,-100,640,480}));
+        const auto exported=export_source_lines(snapshot,true,true);
+        const auto batch=decode_source_lines(encode_source_lines(exported.batch));
+        check(batch.lines.size()==2 && exported.coverage.displayed_words==2,
+              "tilted rows survive the native wire");
+        if(batch.lines.size()==2) {
+            const auto& a=batch.lines[0].words[0];
+            const auto& b=batch.lines[1].words[0];
+            check(source_boxes_overlap(a.box,b.box) && separate_tilted_words(a,b) &&
+                  a.box.width==188 && b.box.width==188 && a.box.height==84 && b.box.height==84,
+                  "neither fitted row is moved or squeezed into a horizontal strip");
+            int ink_a{},ink_b{};
+            for(int y=b.box.y;y<a.box.bottom();++y) {
+                const auto [l,r]=tilted_span(a,y-a.box.y);
+                const auto [s,t]=tilted_span(b,y-b.box.y);
+                ink_a+=r-l;
+                ink_b+=t-s;
+                check(l==r || s==t || b.box.x+t<=a.box.x+l,
+                      "shared scanlines give each tilted row its own pixels");
+            }
+            check(ink_a>0 && ink_b>0,"both rows draw inside the shared bounds");
+            auto bad=batch;
+            auto& other=bad.lines[1].words[0];
+            other.box.y-=20;
+            bool refused{};
+            try { bad.validate(); } catch(const std::runtime_error&) { refused=true; }
+            check(refused,"true tilted ink overlap is refused");
+            other=b;
+            other.drawing=SourceWord::Drawing::unfitted_ink;
+            refused=false;
+            try { bad.validate(); } catch(const std::runtime_error&) { refused=true; }
+            check(refused,"a reading-only direction cannot authorize shared drawing bounds");
+        }
+    }
     { // All four fringes, multiple neighbours, and minimum target size.
         using namespace okuread::reading_fixture;
         const SourceWord word{{10,10,10,10},OKUREAD_TEXT("Token")};

@@ -21,6 +21,10 @@ inline bool same_line(const SourceLine& a,const SourceLine& b,bool drawing=true,
     for(std::size_t i=0;i<a.words.size();++i) {
         const auto& x=a.words[i];const auto& y=b.words[i];
         if(drawing?!same_word_style(x,y,covers):x.text!=y.text)return false;
+        // A changed slope can change the shaped reading target even when
+        // both upright bounds and the accessible name are unchanged.
+        if(!drawing && (projected_tilt(x)!=projected_tilt(y) ||
+                        (projected_tilt(x) && x.quad!=y.quad)))return false;
         if(std::abs(std::int64_t(x.box.x)-y.box.x)>tolerance ||
            std::abs(std::int64_t(x.box.y)-y.box.y)>tolerance ||
            std::abs(x.box.right()-y.box.right())>tolerance ||

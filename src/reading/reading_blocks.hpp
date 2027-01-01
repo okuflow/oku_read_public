@@ -285,7 +285,7 @@ struct TiltedBlock {
 // fill a hole (even an entire row), but never votes on the orientation.
 // Unlike a single label, a small tilt has to explain the rise or fall of
 // multiple independent rows. Short noisy quads alone are not evidence.
-inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std::size_t>& ids) {
+inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std::size_t>& ids,bool perspective=false) {
     std::vector<double> slopes,heights;
     for(const auto i:ids)for(const auto& word:source.lines[i].words) {
         const auto text=text_frame(word);
@@ -300,8 +300,18 @@ inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std:
     };
     const double slope=median(slopes),x=1/std::hypot(1.,slope),h=median(heights);
     const LabelAxis axis{x,x*slope,h};
+    // A photographed page can have slightly different baselines at the
+    // top and bottom. Require a strong local consensus before allowing
+    // that drift. Level UI and isolated angled labels cannot supply it.
+    if(perspective) {
+        if(slopes.size()<10 || std::abs(axis.y)<.2)return {};
+        const auto aligned=std::count_if(slopes.begin(),slopes.end(),[&](double s) {
+            return std::abs(s*axis.x-axis.y)<=.09*std::hypot(1.,s);
+        });
+        if(10*static_cast<std::size_t>(aligned)<9*slopes.size())return {};
+    }
     TiltedBlock result{axis,{}};
-    struct Word {std::size_t line;double along,across,half;bool measured;};
+    struct Word {std::size_t line;double along,across,half,measured_length;};
     std::vector<Word> words;
     for(const auto i:ids)for(const auto& word:source.lines[i].words) {
         const auto b=source_box(word);
@@ -311,13 +321,13 @@ inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std:
             // Bound angular disagreement independently of the length of the
             // word. The angle of a short word is noise, so only bound how far
             // its end leaves the row.
-            if(length<1.5*tall ? turn>.2*tall : dy*axis.y<=0 || turn>.035*length)return {};
+            if(length<1.5*tall ? turn>.2*tall : dy*axis.y<=0 || turn>(perspective?.22:.035)*length)return {};
         }
         // The upright box, turned back to the axis, is longer than the word, by
         // up to its height at 45 degrees. A reported card in a script face
         // needs that extra room: its words stand further apart than 1.2h.
         words.push_back({i,axis.along(b),axis.across(b),
-                         .5*(x*b.width+std::abs(axis.y)*b.height),known});
+                         .5*(x*b.width+std::abs(axis.y)*b.height),known?length:0.});
     }
     std::sort(words.begin(),words.end(),[](auto a,auto b){return a.across<b.across;});
     std::vector<std::size_t> assigned(source.lines.size());
@@ -327,20 +337,33 @@ inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std:
         // Anchor the band at its first centre to prevent transitive
         // staircase joins. Reject gutters and unrelated rows.
         auto last=first+1;
-        while(last!=words.end() && last->across-first->across<=.6*h)++last;
+        while(last!=words.end() && last->across-first->across<=(perspective?.85:.6)*h)++last;
         const double centre=.5*(first->across+(last-1)->across);
         std::sort(first,last,[](auto a,auto b){return a.along<b.along;});
         const auto& tail=*(last-1);
         const double start=first->along-first->half,stop=tail.along+tail.half;
-        if(!result.rows.empty() && (centre-previous<.85*h || centre-previous>3*h ||
+        if(!result.rows.empty() && (centre-previous<.85*h || centre-previous>(perspective?4:3)*h ||
                                     start>=right || stop<=left))return {};
         previous=centre;left=start;right=stop;
         result.rows.push_back({{},centre,start,stop});
         auto& row=result.rows.back().lines;
         bool measured{};
         for(auto at=first;at!=last;++at) {
-            if(at!=first && at->along-(at-1)->along>at->half+(at-1)->half+1.2*h)return {};
-            measured|=at->measured;
+            // A wider band must not interleave two rows. Test the actual
+            // measured lengths here, since the projected boxes are padded.
+            if(perspective && at!=first && at->measured_length && (at-1)->measured_length &&
+               at->along-(at-1)->along<.5*(at->measured_length+(at-1)->measured_length)-.3*h)return {};
+            if(at!=first && at->along-(at-1)->along>at->half+(at-1)->half+(perspective?2:1.2)*h) {
+                // A missed word can leave a hole in one row. A column
+                // gutter stays empty in the neighbouring rows as well.
+                const double middle=.5*(at->along-at->half+(at-1)->along+(at-1)->half);
+                if(!perspective || std::none_of(words.begin(),words.end(),[&](const Word& other) {
+                    const auto distance=std::abs(other.across-centre);
+                    return other.measured_length && distance>.85*h && distance<3*h &&
+                           std::abs(other.along-middle)<other.half;
+                }))return {};
+            }
+            measured|=at->measured_length>0;
             // Native targets and text of a source line are indivisible.
             auto& owner=assigned[at->line];
             if(!owner)row.push_back(at->line);
@@ -356,7 +379,7 @@ inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std:
             ++confirmed;
         first=last;
     }
-    if(confirmed<2)return {};
+    if(confirmed<(perspective?4U:2U))return {};
     return result;
 }
 
@@ -416,6 +439,7 @@ inline std::vector<TiltedBlock> tilted_blocks(const SourceLines& source,const st
         auto block=tilted_block(source,all);
         if(block.rows.empty() && all.size()>ids.size())block=tilted_block(source,ids);
         else ids=std::move(all);
+        if(block.rows.empty())block=tilted_block(source,ids,true);
         if(block.rows.empty())continue;
         std::vector<bool> member(size);
         for(const auto id:ids)member[id]=true;

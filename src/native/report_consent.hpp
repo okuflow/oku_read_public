@@ -21,7 +21,8 @@ enum class ReportChoice : unsigned
 inline constexpr wchar_t report_title[] = L"Report an issue \u00b7 OkuRead";
 inline constexpr wchar_t report_heading[] = L"Open a new GitHub issue?";
 inline constexpr wchar_t report_body[] =
-    L"Opening the draft sends GitHub details about Windows, your GPUs, displays and OkuRead settings. Your browser "
+    L"Opening the draft sends GitHub details about Windows, GPUs, displays, OkuRead settings, the reading engine, "
+    L"timings and word counts. It leaves out the text you read. Your browser "
     L"may save them in its history. OkuRead submits nothing. You decide whether to post a public issue.\r\n\r\n"
     L"Check every monitor for private information. Screenshots replace your clipboard with one image of all monitors "
     L"without and with OkuRead text, which may be from an earlier read. Other apps can read the clipboard.\r\n\r\n"
@@ -99,7 +100,7 @@ inline constexpr wchar_t report_capture_failed_line[] =
 
 // The only addresses handed to the browser: the public repository's new
 // issue form (decision 0027), optionally with a query, in URL characters only.
-inline constexpr std::wstring_view report_url_prefix = L"https://github.com/Cem-Kaya/oku_read_public/issues/new";
+inline constexpr std::wstring_view report_url_prefix = L"https://github.com/okuflow/oku_read_public/issues/new";
 inline constexpr std::size_t report_url_limit = 8000;
 [[nodiscard]] constexpr bool report_url_acceptable(std::wstring_view url) noexcept
 {

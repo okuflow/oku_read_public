@@ -379,6 +379,7 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable,
         }
     }
     std::vector<SourceBox> accepted_boxes;
+    std::vector<const SourceWord*> accepted_words;
     std::vector<const SourceWord*> neighbour_words;
     // Bound look-ahead work independently of the raw snapshot cap. Above
     // this size retain the established omission policy rather than spending
@@ -461,8 +462,10 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable,
                     continue;
                 }
                 const auto& box = word.box;
-                const bool overlap = (intersects.empty() || competing) && std::any_of(accepted_boxes.begin(), accepted_boxes.end(), [&](const auto& other) {
-                    return source_boxes_overlap(box, other);
+                // Long words on adjacent tilted rows can share most of
+                // their upright bounds without sharing a single ink pixel.
+                const bool overlap = (intersects.empty() || competing) && std::any_of(accepted_words.begin(), accepted_words.end(), [&](const auto* other) {
+                    return source_boxes_overlap(box, other->box) && !(best_effort && separate_tilted_words(word, *other));
                 });
                 if (overlap) {
                     if (const auto reading = retain_readable && rescue_bounded ? reading_fixture::reading_overlap_fallback(word, accepted_boxes, common_top, common_bottom, neighbour_boxes) : std::nullopt) {
@@ -498,6 +501,7 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable,
                 }
             }
             result.batch.lines.push_back(std::move(selected));
+            for (const auto& word : result.batch.lines.back().words) accepted_words.push_back(&word);
         }
         if (!any) break;
     }

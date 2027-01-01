@@ -29,7 +29,7 @@ still apply.
 Report an issue asks for confirmation on every use. Cancel leaves the
 browser and clipboard alone. A user can share technical details alone or
 also request screenshots. The browser opens the public repository's
-[new issue form](https://github.com/Cem-Kaya/oku_read_public/issues/new).
+[new issue form](https://github.com/okuflow/oku_read_public/issues/new).
 The user edits the draft and decides whether to submit it.
 
 Opening the URL sends its contents to GitHub and can leave them in browser
@@ -44,6 +44,20 @@ including on a capture failure. Match those to model names locally, only
 for a matching request. Never put an adapter identifier in the URL or
 infer the OCR GPU from the order of the installed adapters. A failed
 capture can show the intended selection even if OCR did not run.
+
+Keep the current engine setting and the background probe results separate
+from the last read. Match the read by both session and request. Record the
+engine requested for that read, the worker selected, whether the read was
+sent, and any known startup or fallback reasons. A worker can stop or the
+user can change settings while the original document is still available.
+Neither event changes which engine handled that document.
+
+Include available stage timings, detector and recognizer call counts and
+aggregate word counts. Counts for drawing describe eligible geometry and
+cover masks, not proof that the overlay looked right. If a failed refresh
+leaves an earlier document on screen, say so and omit its word counts.
+Never include the words, coordinates of individual words, raw worker
+messages or process identifiers.
 
 [GitHub's issue URL parameters](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/creating-an-issue#creating-an-issue-from-a-url-query)
 can prefill the title and body. They cannot attach local files. GitHub

@@ -10,6 +10,46 @@ namespace okuread::reading_fixture {
 inline bool source_boxes_overlap(SourceBox a,SourceBox b) {
     return a.x<b.right() && b.x<a.right() && a.y<b.bottom() && b.y<a.bottom();
 }
+inline bool projected_tilt(const SourceWord& word) {
+    return word.drawing==SourceWord::Drawing::tilted && word.has_quad;
+}
+// Validated quads wind clockwise in desktop coordinates. If every corner
+// of one lies outside the same edge of the other, their ink cannot meet.
+// Check both sets of edges. A touching edge still takes the ordinary path.
+inline bool separate_tilted_words(const SourceWord& a,const SourceWord& b) {
+    if(!projected_tilt(a) || !projected_tilt(b))return false;
+    const auto outside=[](const SourceWord& frame,const SourceWord& other) {
+        const auto& q=frame.quad;
+        for(unsigned i=0;i<8;i+=2) {
+            const double dx=double(q[(i+2)%8])-q[i],dy=double(q[(i+3)%8])-q[i+1];
+            const double x=frame.box.x+double(q[i])-other.box.x,y=frame.box.y+double(q[i+1])-other.box.y;
+            bool clear=true;
+            for(unsigned k=0;k<8;k+=2)
+                if(dx*(other.quad[k+1]-y)-dy*(other.quad[k]-x)>=0) {clear=false;break;}
+            if(clear)return true;
+        }
+        return false;
+    };
+    return outside(a,b) || outside(b,a);
+}
+
+// Half-open span of pixel centres on one local scanline of a convex word.
+// Both the generated ink and its accessibility target use this footprint.
+inline std::pair<int,int> tilted_span(const SourceWord& word,int row) {
+    const auto& q=word.quad;
+    const double y=row+.5;
+    double left=word.box.width,right=0;
+    for(unsigned i=0;i<8;i+=2) {
+        const double y0=q[i+1],y1=q[(i+3)%8];
+        if((y0>y)==(y1>y))continue;
+        const double x=q[i]+(y-y0)*(double(q[(i+2)%8])-q[i])/(y1-y0);
+        left=std::min(left,x);
+        right=std::max(right,x);
+    }
+    if(left>=right)return {};
+    const auto edge=[&](double x) { return std::clamp(int(std::ceil(x-.5)),0,word.box.width); };
+    return {edge(left),edge(right)};
+}
 // A tiny, unfitted duplicate letter must not occupy the target of a fitted
 // whole word. This only removes its positioned target; document text is built
 // independently. Deliberate fitted text, other literals and large fragments

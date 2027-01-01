@@ -2,6 +2,7 @@
 #include "process.hpp"
 #include "snapshot_wire.hpp"
 #include "protocol.hpp"
+#include "report_read.hpp"
 #include "process_deadline.hpp"
 #include "model_residency.hpp"
 #include <atomic>
@@ -40,7 +41,8 @@ class Broker final {
     std::thread thread_,probe_thread_;
     void probe_workers() noexcept;
     void run() noexcept;
-    void post(reading_fixture::RefreshUpdate value);
+    ReportRead report_;
+    void post(reading_fixture::RefreshUpdate value, const ReportRead& report = {});
     void post_preparation(PreparationUpdate value);
 public:
     Broker(HWND owner,std::filesystem::path directory,std::wstring fixture={},unsigned budget=1536,
@@ -68,6 +70,7 @@ public:
         {std::lock_guard lock(mutex_);gpu_idle_ms_=value.gpu.count();memory_idle_ms_=value.memory.count();automatic_=automatic;++residency_revision_;}
         wake_.notify_all();
     }
+    std::optional<ReportRead> report_read(RequestToken token);
     std::optional<reading_fixture::RefreshUpdate> take();
     std::optional<PreparationUpdate> take_preparation();
 };

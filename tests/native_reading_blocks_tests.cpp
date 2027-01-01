@@ -80,6 +80,56 @@ int main()
                 }
                 check(block_reading_text(page,{{monitor,{}}})==expected+OKUREAD_TEXT('\n'));
             }
+            // Dense rows of timestamps on a photographed page. The end
+            // rows disagree by several degrees, and a clipped word only
+            // has its original reading box. The heading stays horizontal.
+            for(const int sign:{-1,1}) {
+                SourceLines page;
+                page.lines.push_back(line(-1800,-1040,160,22,OKUREAD_TEXT("Activity")));
+                for(int c=3;c>=0;--c)for(int r=4;r>=0;--r) {
+                    const int rise=sign*(16+2*r),dy=std::abs(rise);
+                    const int y=-840+26*r+sign*24*c+(r-2)*(c-1);
+                    auto entry=line(-1640+72*c,y-dy/2,60,18+dy,c?OKUREAD_TEXT("entry"):OKUREAD_TEXT("08:14:2"));
+                    auto& word=entry.words.front();
+                    word.text+=okuread::text_number(r);
+                    if(r==2 && c==1) {
+                        word.drawing=SourceWord::Drawing::approximate;
+                        word.reading_box=word.box;
+                        word.box={word.box.x+12,y+6,36,6};
+                    } else {
+                        const float top=static_cast<float>(std::max(0,-rise)),end=top+static_cast<float>(rise);
+                        word.has_quad=true;
+                        word.drawing=SourceWord::Drawing::tilted;
+                        word.quad={0,top,60,end,60,end+18,0,top+18};
+                    }
+                    page.lines.push_back(std::move(entry));
+                }
+                const auto batch=decode_source_lines(encode_source_lines(page));
+                const auto rows=reading_blocks(batch);
+                check(rows.size()==6 && rows.front().text==OKUREAD_TEXT("Activity"));
+                for(std::size_t r=0;r<5;++r) {
+                    check(rows[1+r].lines.size()==4);
+                    for(std::size_t c=0;c<4;++c)check(rows[1+r].lines[c]==20-5*c-r);
+                }
+                auto changed=batch.lines[1];
+                changed.words.front().quad[2]-=1;
+                check(!same_line(batch.lines[1],changed,false));
+                std::vector<std::size_t> ids(20);
+                std::iota(ids.begin(),ids.end(),1);
+                check(detail::tilted_block(batch,ids,true).rows.size()==5);
+                // An ambiguous extra fit in the same band must not be
+                // threaded through the row. Nor may we bridge two columns.
+                auto ambiguous=batch;
+                ambiguous.lines[2].words.front().box.y-=17;
+                check(detail::tilted_block(ambiguous,ids,true).rows.empty());
+                auto columns=batch;
+                for(std::size_t i=1;i<=10;++i) {
+                    auto& b=columns.lines[i].words.front().box;
+                    b.x+=120;
+                    b.y+=sign*40;
+                }
+                check(detail::tilted_block(columns,ids,true).rows.empty());
+            }
             // A backend without an ink-fit pass has only the detector's
             // direction. It gives the same rows and never a drawn quad.
             const auto unmeasured=[](SourceLines page) {

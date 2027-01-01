@@ -11,6 +11,10 @@ namespace
 {
 using namespace okuread::native_ui::issue_report;
 using okuread::prototype::WorkflowFailure;
+using okuread::prototype::accelerator::Backend;
+using okuread::prototype::OcrEngine;
+using okuread::native_app::WorkerSelection;
+using Timing = okuread::prototype::ipc::WorkerTiming;
 
 unsigned failures{}, checks{};
 void check(bool passed, const char *what, int line)
@@ -220,18 +224,19 @@ void reader_gpu()
     auto d = hybrid_laptop();
     CHECK(reader_gpus(d) == L"unknown");
     d.last_read.emplace();
-    d.last_read->monitors = 2;
+    auto &metric = d.last_read->timing.emplace();
+    metric.monitors = 2;
     d.gpus.push_back(gpu(second_nvidia_luid, nvidia_vendor, L"NVIDIA RTX A2000", {32, 0, 15, 6614}));
     // Neither display is on GPU 3. The worker explicitly chose it.
-    d.last_read->adapters = {second_nvidia_luid};
+    metric.add_frame_adapter(second_nvidia_luid);
     CHECK(reader_gpus(d) == L"GPU 3 (NVIDIA RTX A2000)");
-    d.last_read->adapters.push_back(nvidia_luid);
+    metric.add_frame_adapter(nvidia_luid);
     const auto text = body(d, false, d.gpus.size(), d.displays.size());
     CHECK(contains(text, L"GPU 3 (NVIDIA RTX A2000), GPU 2 (NVIDIA GeForce RTX 4070 Laptop GPU)"));
     CHECK(!contains(text, std::to_wstring(second_nvidia_luid)));
     d.gpus.pop_back();
     CHECK(reader_gpus(d) == L"unknown, GPU 2 (NVIDIA GeForce RTX 4070 Laptop GPU)");
-    d.last_read->adapters.clear();
+    metric = {};
     CHECK(reader_gpus(d) == L"unknown");
 }
 
@@ -240,7 +245,7 @@ void draft_shape()
     const auto d = hybrid_laptop();
     const auto url = draft_url(d, false);
     CHECK(!url.empty() && url.size() <= maximum_url_length);
-    CHECK(url.starts_with(L"https://github.com/Cem-Kaya/oku_read_public/issues/new?title="));
+    CHECK(url.starts_with(L"https://github.com/okuflow/oku_read_public/issues/new?title="));
     CHECK(count(url, L"?") == 1 && count(url, L"&") == 1 && count(url, L"=") == 2);
     const auto parts = parse(url);
     CHECK(parts.has_value());
@@ -276,11 +281,13 @@ void draft_shape()
     CHECK(contains(text, L"OCR GPU selection: unknown"));
     CHECK(contains(text, L"OCR path: no backend selected"));
     auto selected = d;
-    selected.backend = okuread::prototype::accelerator::Backend::tensorrt;
+    auto &read = selected.last_read.emplace();
+    read.dispatched = true;
+    read.selection.selected = Backend::tensorrt;
     CHECK(contains(body(selected, false, 2, 2), L"Windows Graphics Capture, D3D11, CUDA, TensorRT"));
-    selected.backend = okuread::prototype::accelerator::Backend::directml;
+    read.selection.selected = Backend::directml;
     CHECK(contains(body(selected, false, 2, 2), L"Windows Graphics Capture, D3D11, D3D12, DirectML"));
-    selected.backend = okuread::prototype::accelerator::Backend::amd;
+    read.selection.selected = Backend::amd;
     const auto hip = body(selected, false, 2, 2);
     if constexpr (okuread::prototype::accelerator::compiled.amd)
         CHECK(contains(hip, L"Windows Graphics Capture, D3D11, D3D12, AMD HIP"));
@@ -289,6 +296,101 @@ void draft_shape()
     CHECK(!contains(hip, L"DirectML") && !contains(hip, L"TensorRT"));
     CHECK(!contains(text, L"not listed"));
     CHECK(!contains(text, L"Last read"));
+}
+
+void engine_and_snapshot()
+{
+    using Outcome = WorkerSelection::Outcome;
+    auto d = hybrid_laptop();
+    d.portable_build = true;
+    d.settings.ocr_engine = OcrEngine::cpu; // Changed after the read.
+    d.probed = 1U | okuread::prototype::accelerator::mask(Backend::directml) |
+               okuread::prototype::accelerator::mask(Backend::cpu);
+    auto &read = d.last_read.emplace();
+    read.token = {87654321, 98765432};
+    CHECK(read.matches({87654321, 98765432}));
+    CHECK(!read.matches({87654321, 98765431}));
+    CHECK(!read.matches({87654322, 98765432}));
+    CHECK(!okuread::native_app::ReportRead{}.matches({}));
+    read.preferred = static_cast<unsigned>(OcrEngine::amd);
+    read.selection.note(Backend::amd, Outcome::declined);
+    read.selection.note(Backend::directml, Outcome::ready);
+    read.dispatched = read.reused_worker = true;
+    auto &timing = read.timing.emplace();
+    timing.monitors = timing.hybrid_monitors = 1;
+    timing.add_frame_adapter(nvidia_luid);
+    timing.milliseconds[Timing::capture] = 18.8;
+    timing.milliseconds[Timing::capture_copy] = 1.8;
+    timing.milliseconds[Timing::models] = 32;
+    timing.detector_calls = 3;
+    timing.recognizer_calls = 12;
+    d.words = WordCounts{40, 3, 39, 26, 5, 4, 18};
+    const auto url = draft_url(d, true);
+    CHECK(okuread::native_ui::report_url_acceptable(url));
+    const auto parts = parse(url);
+    CHECK(parts.has_value());
+    if (!parts)
+        return;
+    const auto &text = parts->body;
+    CHECK(contains(text, L"portable build"));
+    CHECK(contains(text, L"Current engine setting: CPU"));
+    CHECK(contains(text, L"Passed startup probes: DirectML, CPU"));
+    CHECK(contains(text, L"Read request: AMD HIP, selected DirectML (fallback), reused worker"));
+    CHECK(contains(text, L"AMD HIP: worker declined startup"));
+    CHECK(contains(text, L"OCR GPU selection: GPU 2 (NVIDIA GeForce RTX 4070 Laptop GPU)"));
+    CHECK(contains(text, L"1 monitor, 1 read across GPUs"));
+    CHECK(contains(text, L"models 32, capture 19, copy 2"));
+    CHECK(contains(text, L"detector 3, recognizer 12"));
+    CHECK(contains(text, L"recognized 40, uncertain 3, reading document 39, eligible to draw 26"));
+    CHECK(contains(text, L"projected 5, approximate 4, with cover masks 18"));
+    CHECK(!contains(text, L"87654321") && !contains(text, L"98765432"));
+    CHECK(!contains(text, number(nvidia_luid)));
+    d.earlier_snapshot = true;
+    CHECK(!contains(status_lines(d), L"Word counts"));
+    CHECK(contains(status_lines(d), L"earlier read"));
+
+    read.preferred = 0;
+    read.selection = {};
+    read.selection.note(Backend::amd, Outcome::previous_fault);
+    read.selection.note(Backend::vulkan, Outcome::worker_missing);
+    read.selection.note(Backend::tensorrt, Outcome::driver_missing);
+    read.selection.note(Backend::cpu, Outcome::ready);
+    read.timing.reset();
+    const auto cpu = body(d, false, 2, 2);
+    CHECK(contains(cpu, L"Automatic, selected CPU"));
+    CHECK(contains(cpu, L"AMD HIP: skipped after an earlier fault"));
+    CHECK(contains(cpu, L"Vulkan: worker file not found"));
+    CHECK(contains(cpu, L"CUDA/TensorRT: required driver not found"));
+    CHECK(contains(cpu, L"OCR GPU selection: none (CPU)"));
+    CHECK(contains(cpu, L"CPU, ONNX Runtime"));
+    CHECK(!contains(cpu, L"Worker timing"));
+    read.selection = {};
+    read.selection.note(Backend::amd, Outcome::starting);
+    read.dispatched = false;
+    d.probed = 0;
+    CHECK(contains(engine_lines(d), L"checking"));
+    CHECK(contains(engine_lines(d), L"AMD HIP: startup did not finish"));
+    CHECK(contains(engine_lines(d), L"read not dispatched"));
+    CHECK(!contains(engine_lines(d), L"selected AMD HIP"));
+
+    read.dispatched = true;
+    read.selection = {};
+    read.selection.note(Backend::vulkan, Outcome::ready);
+    CHECK(contains(body(d, false, 2, 2), L"Vulkan, ncnn"));
+    if constexpr (okuread::prototype::accelerator::compiled.amd)
+    {
+        read.selection = {};
+        read.selection.note(Backend::amd, Outcome::ready);
+        d.gpus.push_back(gpu(9876543210ULL, 0x1002, L"AMD Radeon RX 6500 XT", {32, 0, 21045, 35002}));
+        auto &amd = read.timing.emplace();
+        amd.monitors = amd.hybrid_monitors = 1;
+        amd.add_frame_adapter(9876543210ULL);
+        const auto hip = body(d, false, 3, 2);
+        CHECK(contains(hip, L"Automatic, selected AMD HIP"));
+        CHECK(contains(hip, L"GPU 3 (AMD Radeon RX 6500 XT)"));
+        CHECK(contains(hip, L"driver 32.0.21045.35002"));
+        CHECK(!contains(hip, L"9876543210"));
+    }
 }
 
 void screenshot_section()
@@ -316,7 +418,13 @@ void status_and_failures()
     d.state = okuread::prototype::WorkflowState::error;
     d.failure = WorkflowFailure::hybrid_capture;
     d.reader_lost = true;
-    d.last_read = LastRead{2, 1, 3, 0x887A0005U, 412400, 530000, {}};
+    auto &timing = d.last_read.emplace().timing.emplace();
+    timing.monitors = 2;
+    timing.hybrid_monitors = 1;
+    timing.capture_failure_stage = 3;
+    timing.capture_hresult = 0x887A0005U;
+    timing.milliseconds[Timing::ocr] = 412.4;
+    d.total_us = 530000;
     const auto parts = parse(draft_url(d, false));
     CHECK(parts.has_value());
     if (!parts)
@@ -327,6 +435,9 @@ void status_and_failures()
     CHECK(contains(parts->body, L"link to the reader lost"));
     CHECK(contains(parts->body, L"Last read with timing: 2 monitors, 1 read across GPUs, OCR 412 ms, total 530 ms; capture "
                                 L"failed at session, 0x887A0005\n"));
+    timing.milliseconds[Timing::ocr] = 0;
+    CHECK(contains(status_lines(d), L"OCR timing unavailable"));
+    CHECK(contains(status_lines(d), L"copy n/a, first frame n/a"));
     // Every failure category has a name and a fixed brief.
     for (unsigned i = 0; i < okuread::prototype::workflow_failure_count; ++i)
     {
@@ -432,6 +543,15 @@ void length_bound()
     // A link that cannot fit even without displays or GPUs is refused, not cut.
     CHECK(draft_url(d, false, 200).empty());
     CHECK(draft_url(hybrid_laptop(), false, 60).empty());
+    // A very long list of selected adapter names must not prevent a draft
+    // after the corresponding hardware lines have been omitted.
+    auto &metric = d.last_read.emplace().timing.emplace();
+    metric.monitors = maximum_gpus;
+    for (const auto &adapter : d.gpus)
+        metric.add_frame_adapter(adapter.adapter);
+    CHECK(reader_gpus(d, 0).starts_with(L"GPU 1, GPU 2"));
+    const auto compact = draft_url(d, true);
+    CHECK(!compact.empty() && compact.size() <= maximum_url_length);
     // Displays beyond the collection bound are counted too.
     auto many = hybrid_laptop();
     many.displays_not_collected = 3;
@@ -446,6 +566,7 @@ int main()
     shapes();
     reader_gpu();
     draft_shape();
+    engine_and_snapshot();
     screenshot_section();
     status_and_failures();
     settings_wording();

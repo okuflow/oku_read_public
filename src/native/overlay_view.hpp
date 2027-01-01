@@ -21,6 +21,7 @@
 #include "app_icon.hpp"
 #include "update.hpp"
 #include "refresh_stream.hpp"
+#include "report_read.hpp"
 #include "refresh_deadline.hpp"
 #include "native_workflow.hpp"
 #include "isolated_desktop.hpp"
@@ -101,6 +102,7 @@ struct Application
         // exposure before the report's capture, like a read's; the document
         // hook says whether Read document is shown without capture exclusion.
         std::function<bool()> report_barrier, report_document_capturable;
+        std::function<std::optional<native_app::ReportRead>(RequestToken)> report_read;
     } hooks;
 
     struct Presentation
@@ -151,7 +153,7 @@ struct Application
     void offer_update(updates::Version version);
     void ask_update(bool manual = false);
     void update_finished(bool success);
-    std::uint64_t last_read_request{};
+    RequestToken last_read_token{};
     HWND hints{};
     std::wstring hint_text;
     HFONT font{}, brand_font{}, glyph_font{};

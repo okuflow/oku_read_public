@@ -405,7 +405,7 @@ void Application::refresh_request()
 
 void Application::begin_refresh(okuread::RequestToken token)
 {
-    last_read_request = token.request;
+    last_read_token = token;
     end_preparation();
     for (const auto *key : {L"OkuRead.App.PreparationComponent", L"OkuRead.App.PreparationComponents", L"OkuRead.App.PreparationPhase"})
         SetPropW(root, key, nullptr);

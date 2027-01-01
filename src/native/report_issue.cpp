@@ -255,50 +255,28 @@ std::uint64_t property(HWND window, const wchar_t *name) noexcept
 {
     return window ? static_cast<std::uint64_t>(reinterpret_cast<UINT_PTR>(GetPropW(window, name))) : 0;
 }
-// The reader's numeric telemetry from the last read that reported it
-// (broker.cpp). Monitors is never zero once set.
-std::optional<issue_report::LastRead> last_read(HWND root, std::uint64_t request)
-{
-    constexpr auto stamp = L"OkuRead.Latency.WorkerMetricsGeneration";
-    if (!request || property(root, stamp) != request)
-        return std::nullopt;
-    const auto monitors = property(root, L"OkuRead.Latency.Monitors");
-    if (!monitors || monitors > issue_report::maximum_displays)
-        return std::nullopt;
-    issue_report::LastRead timing;
-    timing.monitors = static_cast<unsigned>(monitors);
-    timing.hybrid_monitors =
-        static_cast<unsigned>(std::min<std::uint64_t>(property(root, L"OkuRead.Latency.HybridMonitors"), timing.monitors));
-    timing.capture_failure_stage =
-        static_cast<unsigned>(std::min<std::uint64_t>(property(root, L"OkuRead.Latency.CaptureFailureStage"), 255));
-    timing.capture_hresult = static_cast<std::uint32_t>(property(root, L"OkuRead.Latency.CaptureHresult"));
-    timing.ocr_us = property(root, L"OkuRead.Latency.OcrUs");
-    timing.total_us = property(root, L"OkuRead.Latency.TotalUs");
-    const auto count = property(root, L"OkuRead.Latency.OcrAdapterCount");
-    if (count <= monitors)
-        for (std::uint64_t i = 0; i < count; ++i)
-        {
-            const auto key = L"OkuRead.Latency.OcrAdapter" + std::to_wstring(i);
-            const auto adapter = property(root, key.c_str());
-            if (!adapter)
-            {
-                timing.adapters.clear();
-                break;
-            }
-            timing.adapters.push_back(adapter);
-        }
-    if (property(root, stamp) != request)
-        return std::nullopt;
-    return timing;
-}
-
 issue_report::Diagnostics collect(const Application &app)
 {
     issue_report::Diagnostics d;
     d.app_version = app_version();
-    d.backend = static_cast<prototype::accelerator::Backend>(reinterpret_cast<UINT_PTR>(GetPropW(app.root, L"OkuRead.App.Accelerator")));
+    if (app.hooks.available_backends)
+        d.probed = app.hooks.available_backends();
+    if (app.hooks.report_read && app.last_read_token.request)
+    {
+        auto read = app.hooks.report_read(app.last_read_token);
+        if (read && read->matches(app.last_read_token))
+        {
+            d.last_read = *read;
+            d.total_us = property(app.root, L"OkuRead.Latency.TotalUs");
+        }
+    }
 #ifdef OKUREAD_INSTALLED_LAYOUT
+#ifdef OKUREAD_WIN_GET_UPDATES
+    // Only the MSI target includes the registered-install update path.
     d.installed_build = true;
+#else
+    d.portable_build = true;
+#endif
 #endif
     windows_version(d);
     d.gpus = graphics_adapters();
@@ -325,9 +303,29 @@ issue_report::Diagnostics collect(const Application &app)
     {
         d.text_found = true;
         d.drawing_failed = !shown->visual_available;
+        d.earlier_snapshot = shown->token != app.last_read_token;
+        if (app.view && !d.earlier_snapshot)
+        {
+            auto &counts = d.words.emplace();
+            counts.recognized = app.view->coverage.recognized;
+            counts.uncertain = app.view->coverage.uncertain;
+            counts.document = shown->words;
+            for (const auto &line : app.view->source.lines)
+                for (const auto &word : line.words)
+                {
+                    if (!word.can_draw())
+                        continue;
+                    ++counts.drawable;
+                    if (word.has_quad)
+                        ++counts.projected;
+                    if (word.is_approximate())
+                        ++counts.approximate;
+                    if (word.ink_cover)
+                        ++counts.with_cover;
+                }
+        }
     }
     d.reader_lost = app.channel_failed;
-    d.last_read = last_read(app.root, app.last_read_request);
     switch (app.appearance())
     {
     case native::Appearance::high_contrast:

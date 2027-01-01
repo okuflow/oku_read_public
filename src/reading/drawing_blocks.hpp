@@ -340,8 +340,8 @@ inline std::vector<ReadingBlock> drawing_blocks(const SourceLines &source, const
     }
     // Drawing HWNDs have no reading provider. Pack their generated pixels
     // independently of the native paragraphs, within the same bitmap budget.
-    // SourceLines validation forbids overlapping word boxes, so composing
-    // unrelated lines cannot change their ink or z-order at any word pixel.
+    // Interleaved tilted boxes have disjoint projected ink. The raster
+    // copy clips those words to their own scanlines even in a shared plane.
     struct Node {
         ReadingBlock block;
         std::uint32_t generation{};

@@ -331,7 +331,7 @@ void report_question_and_link_rules()
     using namespace okuread::native_ui;
     const std::wstring body = report_body;
     for (const auto *part : {L"every monitor", L"clipboard", L"Ctrl+V", L"public", L"never submit", L"submits nothing",
-                             L"private information", L"cannot attach", L"displays", L"OkuRead settings"})
+                             L"private information", L"cannot attach", L"displays", L"OkuRead settings", L"word counts", L"leaves out the text"})
         CHECK(contains(body, part));
     CHECK(!contains(body, L"OCR") && !contains(body, L"napshot"));
     const auto count_of = [](std::wstring_view text, wchar_t c) { return std::count(text.begin(), text.end(), c); };
@@ -365,9 +365,10 @@ void report_question_and_link_rules()
     CHECK(report_url_acceptable(base));
     CHECK(report_url_acceptable(base + L"?title=OkuRead%200.2&body=%E2%80%A6-._~"));
     for (const auto &bad :
-         {std::wstring{}, std::wstring(L"http://github.com/Cem-Kaya/oku_read_public/issues/new"),
-          std::wstring(L"https://github.com/Cem-Kaya/oku_read_public/issues/newer"),
-          std::wstring(L"https://github.com.evil.example/Cem-Kaya/oku_read_public/issues/new"),
+         {std::wstring{}, std::wstring(L"http://github.com/okuflow/oku_read_public/issues/new"),
+          std::wstring(L"https://github.com/Cem-Kaya/oku_read_public/issues/new"),
+          std::wstring(L"https://github.com/okuflow/oku_read_public/issues/newer"),
+          std::wstring(L"https://github.com.evil.example/okuflow/oku_read_public/issues/new"),
           std::wstring(L"https://github.com/Cem-Kaya/another_repository/issues/new"), base + L"/../x", base + L"?title=a b",
           base + L"?title=\"x\"", base + L"?title=%G0", base + L"?title=%4", base + L"?body=\u00e9",
           base + L"?body=a\r\nb", base + L"?" + std::wstring(report_url_limit, L'a')})
