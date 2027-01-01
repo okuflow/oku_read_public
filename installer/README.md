@@ -13,6 +13,39 @@ without signing in or running JavaScript.
 | x64 portable ZIP | `msvc-amd` | AMD HIP, DirectML, Vulkan, CPU |
 | ARM64 portable ZIP | `msvc-arm64` | DirectML, CPU |
 
+## Build packages without a GPU
+
+Run `installer/build_windows.py` with an x64 or x64-to-ARM64 MSVC environment
+matching the **target**. It calls the shipping presets above and packages one
+artifact. Compilation is offline. No attached GPU, driver, TensorRT engine
+cache or desktop session is needed. MSI builds still need the CUDA compiler
+and the appropriate TensorRT SDK. The script checks the linked CUDA worker
+with `cuobjdump` for every native image and the PTX target in the release
+preset. The x64 packages also require the current Radeon qualification record.
+
+Keep a local JSON file per architecture under work storage. Values are paths
+relative to that JSON file or absolute paths. Use the inputs from the MSI
+command below with the keys `crt`, `crt-license`, `model-license`, `dictionary`,
+`cuda`, `sdk`, `trt-license`, `wix` and `ui-extension`. Add `ncnn` for the
+x64 ncnn CMake directory. Optional keys are `openmp` (x64) and `pins` (MSI).
+ZIPs only require the CRT, licenses and the x64 ncnn directory where applicable.
+Prepare the shared offline payload and shader tools first.
+
+```powershell
+$work = (Resolve-Path .work).Path
+$env:OKUREAD_WORK_DIR = $work
+$env:TEMP = $env:TMP = (New-Item -Force -ItemType Directory "$work/tmp").FullName
+python -B installer/build_windows.py --arch x64 --package msi --inputs "$work/x64.json" --output "$work/dist/x64-msi"
+```
+
+Use `--package zip` for the portable build. For ARM64 change the compiler
+environment, `--arch` and inputs. Use a fresh output directory for every
+package. Keep the four `build/release-<preset>` directories and the WiX
+CAB cache across releases. Ninja tracks source, header and command changes
+so an unrelated edit can reuse compiled kernels. Use a clean build tree
+after replacing tools or SDKs in place. Each release still needs the
+[current source and hardware checks](../docs/release-process.md).
+
 ## MSI
 
 Build `msvc-hybrid`

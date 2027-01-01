@@ -103,7 +103,7 @@ void grow_core()
 
 int column_top(int x) { return int(scratch[column_base + 2 * x]); }
 int column_bottom(int x) { return int(scratch[column_base + 2 * x + 1]); }
-uint part(float p) { return uint(clamp(floor(p * 255.0f + 0.5f), 0.0f, 255.0f)); }
+uint part(float value) { return uint(clamp(floor(value * 255.0f + 0.5f), 0.0f, 255.0f)); }
 int byte_of(uint word, int shift) { return int((word >> uint(shift)) & 255u); }
 // One letter for each run of columns with ink. Zero unless every run can be a
 // letter of the recognized text.

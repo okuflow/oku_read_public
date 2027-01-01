@@ -101,7 +101,10 @@ struct Buffers {
 #define OUT(T) T&
 #define INOUT(T) T&
 #define LANES 1
-#define LANE 0
+// Keep the shared shader's lane tests ordinary expressions for MSVC.
+// The optimizer folds them away in the single-lane CPU implementation.
+inline int cpu_lane() noexcept { return 0; }
+#define LANE cpu_lane()
 #define SYNC() static_cast<void>(0)
 struct ColorKernel : Buffers<ColorRequest> {
 #include "../vulkan/shaders/word_colors.glsl"
