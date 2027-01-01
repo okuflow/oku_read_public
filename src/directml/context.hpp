@@ -75,6 +75,11 @@ public:
     // queued. Later work on Context::queue() sees the new contents.
     // Host-visible buffers are plain memory: do not touch them while the GPU
     // may still be using them.
+    // Only after the last GPU use has completed. Wipe a mapped allocation
+    // before keeping the empty buffer for a later page.
+    void clear_mapped() const noexcept {
+        if (mapped_) SecureZeroMemory(mapped_, static_cast<std::size_t>(size_));
+    }
     void upload(const void* data, std::size_t bytes, std::size_t offset = 0) const;
     void download(void* data, std::size_t bytes, std::size_t offset = 0) const;
 
@@ -117,14 +122,26 @@ class Context {
 public:
     // Picks the first adapter in DXGI high-performance order that is real
     // hardware with Shader Model 6.0. Never WARP. Throws NoDeviceError.
-    // A preferred vendor restricts the choice to the first hardware
-    // adapter. Do not skip a faster card to run a vendor-specific worker.
     using DeviceFilter = std::function<bool(ID3D12Device*)>;
     // A vendor-specific worker can begin device discovery once the
     // hardware adapter is known. Only accept() can approve the device.
     using BeginDiscovery = std::function<void(LUID)>;
-    explicit Context(const DeviceFilter& accept = {}, std::uint32_t preferred_vendor = 0,
-                     const BeginDiscovery& begin = {});
+    // A vendor-specific worker may skip other vendors. Automatic avoids
+    // choosing integrated graphics ahead of a preferred discrete card.
+    // An explicit choice or a previously verified LUID lifts that limit.
+    struct Vendor {
+        std::uint32_t id{};
+        bool integrated{};
+        BeginDiscovery begin{};
+        enum class Candidate { skip, discrete_only, any };
+        [[nodiscard]] Candidate candidate(std::uint32_t vendor, bool first_hardware) const noexcept {
+            if (id && id != vendor) return Candidate::skip;
+            if (id && !first_hardware && !integrated) return Candidate::discrete_only;
+            return Candidate::any;
+        }
+    };
+    explicit Context(const DeviceFilter& accept = {}) : Context(accept, Vendor{}) {}
+    Context(const DeviceFilter& accept, const Vendor& vendor);
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;

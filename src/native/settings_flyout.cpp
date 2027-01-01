@@ -130,8 +130,9 @@ void SettingsFlyout::open(Input input)
     document_ = button(prototype::workflow_labels::read_document.text, advanced_document_id);
     model_state_ = text((L"Models: " + input_.model_location).c_str(), advanced_models_id, SS_NOPREFIX);
     ocr_engine_label_ = text(L"OCR e&ngine");
-    for (unsigned i = 0; i < engines_.size(); ++i)
+    for (const auto choice : prototype::ocr_engine_order)
     {
+        const auto i = static_cast<unsigned>(choice);
         const auto id = static_cast<UINT_PTR>(ocr_engine_control_id + i);
         const auto flags = WS_CHILD | BS_AUTORADIOBUTTON | BS_MULTILINE | (i == 0 ? WS_GROUP : 0);
         engines_[i] = CreateWindowExW(0, L"BUTTON", prototype::ocr_engine_labels[i], flags, 0, 0, 1, 1,
@@ -580,17 +581,13 @@ std::wstring SettingsFlyout::engine_status_line(bool include_active) const
     auto hint = ocr_engine_line(input_.settings.ocr_engine, input_.available_ocr_engines);
     if constexpr (prototype::accelerator::compiled.amd)
     {
-        // Automatic has no separate AMD radio button. Name only a worker
-        // that reached readiness, including a fallback selected at startup.
+        // Name only a worker that reached readiness, including a fallback
+        // selected at startup.
         if (!GetPropW(input_.owner, L"OkuRead.App.Private"))
         {
             const auto id = include_active ? reinterpret_cast<UINT_PTR>(GetPropW(input_.owner, L"OkuRead.App.Accelerator")) : 0;
-            if (id == static_cast<UINT_PTR>(prototype::accelerator::Backend::amd))
-                hint += L" AMD HIP is active.";
-            else if (id > 0 && id < prototype::ocr_engine_count)
+            if (id > 0 && id < prototype::ocr_engine_count)
                 hint += L" " + std::wstring(prototype::ocr_engine_labels[id]) + L" is active.";
-            else if (input_.settings.ocr_engine == prototype::OcrEngine::automatic)
-                hint += L" Automatic can use AMD HIP on compatible AMD GPUs.";
         }
     }
     return hint;
@@ -743,8 +740,9 @@ void SettingsFlyout::arrange()
                     add(document_, pad, content, button_height(dc, style, control_text(document_), content, false));
                     add(model_state_, pad, content, text_extent(dc, control_text(model_state_), content).cy);
                     add(ocr_engine_label_, pad, content, text_extent(dc, control_text(ocr_engine_label_), content).cy);
-                    for (const auto engine : engines_)
+                    for (const auto choice : prototype::ocr_engine_order)
                     {
+                        const auto engine = engines_[static_cast<unsigned>(choice)];
                         const auto text_width = std::max<int>(1, content - line - style.scale(32));
                         const auto height = text_extent(dc, control_text(engine), text_width).cy + style.scale(10);
                         add(engine, pad, content, std::max<int>(row, height));

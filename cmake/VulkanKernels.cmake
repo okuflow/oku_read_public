@@ -32,12 +32,13 @@ function(okuread_add_vulkan_shader out_header source_comp symbol)
   add_custom_command(
     OUTPUT "${_spv}" "${_hdr}"
     ${_cmd}
-    DEPENDS "${CMAKE_SOURCE_DIR}/${source_comp}" "${CMAKE_SOURCE_DIR}/tools/linux/embed_spv.py"
+    DEPENDS "${CMAKE_SOURCE_DIR}/${source_comp}" "${CMAKE_SOURCE_DIR}/tools/linux/embed_spv.py" ${ARGN}
     COMMENT "Compiling and embedding Vulkan shader ${source_comp}"
     VERBATIM)
   set(${out_header} "${_hdr}" PARENT_SCOPE)
 endfunction()
 
+include("${CMAKE_CURRENT_LIST_DIR}/WordKernels.cmake")
 set(_okuread_vk_shaders)
 foreach(_shader
   verified_ocr_hash
@@ -56,11 +57,17 @@ foreach(_shader
   okuread_add_vulkan_shader(_hdr "src/vulkan/shaders/${_shader}.comp" "${_shader}")
   list(APPEND _okuread_vk_shaders "${_hdr}")
 endforeach()
+foreach(_shader ${OKUREAD_WORD_SHADERS})
+  okuread_add_vulkan_shader(_hdr "src/vulkan/shaders/${_shader}.comp" "${_shader}" ${OKUREAD_WORD_SHADER_PARTS})
+  list(APPEND _okuread_vk_shaders "${_hdr}")
+endforeach()
 
 add_library(oku_read_vulkan_kernels STATIC
   src/vulkan/context.cpp
   src/vulkan/verified_ocr_hash.cpp
   src/gpu/ocr_kernels.cpp
+  src/gpu/word_kernels.cpp
+  src/gpu/word_requests.cpp
   ${_okuread_vk_shaders})
 target_include_directories(oku_read_vulkan_kernels PUBLIC
   src/vulkan src/gpu
@@ -81,6 +88,7 @@ if(ncnn_FOUND)
   add_library(oku_read_vulkan_ocr STATIC
     src/gpu/dictionary.cpp
     src/vulkan/ncnn_engine.cpp
+    src/gpu/appearance.cpp
     src/gpu/ocr_pipeline.cpp)
   target_include_directories(oku_read_vulkan_ocr PUBLIC src/vulkan)
   target_link_libraries(oku_read_vulkan_ocr PUBLIC

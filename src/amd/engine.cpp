@@ -12,13 +12,15 @@ directml::Context Selection::make_context(Runtime::Library library) {
     const auto open = [library=std::move(library)](std::uint64_t luid) {
         return std::make_unique<Runtime>(-1, compiled_targets(), luid, Runtime::Access::shared_d3d12, library);
     };
-    // Start HIP only for the first hardware adapter, after DXGI has
-    // checked its vendor. Capture only the LUID. The future also joins
-    // on early exits, including failure to create the D3D12 device.
+    // Start HIP only for an AMD adapter, after DXGI has checked its
+    // vendor. Capture only the LUID. The future also joins on early
+    // exits, including failure to create the D3D12 device.
     std::future<std::unique_ptr<Runtime>> pending;
+    std::string declined;
     const auto begin = [&](LUID id) {
         const auto luid = std::bit_cast<std::uint64_t>(id);
         if (selected_ || !luid) return;
+        pending = {};
         try {
             pending = std::async(std::launch::async, open, luid);
         } catch (const std::system_error&) {
@@ -30,9 +32,17 @@ directml::Context Selection::make_context(Runtime::Library library) {
         const auto luid = std::bit_cast<std::uint64_t>(device->GetAdapterLuid());
         if (!luid) return false;
         if (!selected_) {
-            auto rt = pending.valid() ? pending.get() : open(luid);
-            if (!Interop::matches(*rt, device))
-                throw NoDeviceError("AMD OCR requires matching D3D12 and HIP devices.");
+            std::unique_ptr<Runtime> rt;
+            try {
+                rt = pending.valid() ? pending.get() : open(luid);
+                if (!Interop::matches(*rt, device))
+                    throw NoDeviceError("AMD OCR requires matching D3D12 and HIP devices.");
+            } catch (const NoDeviceError& e) {
+                // This adapter has no usable driver or kernels. A PC with
+                // an older Radeon can still have a second, supported one.
+                declined += declined.empty() ? e.what() : std::string(" ") + e.what();
+                return false;
+            }
             // HIP's current device is per host thread.
             rt->activate();
             program_ = std::make_unique<Program>(*rt, ProjectionMath::prefer_int8);
@@ -47,9 +57,10 @@ directml::Context Selection::make_context(Runtime::Library library) {
         return true;
     };
     try {
-        return directml::Context(accept, 0x1002, begin);
+        // A selected device must be found again, whatever its place.
+        return directml::Context(accept, {.id=0x1002, .integrated=adapters_ == Adapters::any || selected_, .begin=begin});
     } catch (const directml::NoDeviceError& e) {
-        throw NoDeviceError(e.what());
+        throw NoDeviceError(declined.empty() ? e.what() : declined);
     }
 }
 
@@ -65,8 +76,8 @@ Session::Session(const Selection& selection, const directml::Context& context)
         throw NoDeviceError("An AMD graphics adapter is required.");
 }
 
-Selection Session::probe(Runtime::Library library) {
-    Selection selection;
+Selection Session::probe(Runtime::Library library, Selection::Adapters adapters) {
+    Selection selection(adapters);
     const auto context = selection.make_context(std::move(library));
     Session session(selection, context);
     std::array<std::uint32_t, 128> data{};

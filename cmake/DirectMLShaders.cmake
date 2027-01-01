@@ -2,6 +2,7 @@
 # glslc, spirv-cross and dxc come from the Vulkan SDK (dxc also ships in the
 # Windows SDK). They are build tools only: the binaries need no Vulkan runtime.
 include_guard(GLOBAL)
+include("${CMAKE_CURRENT_LIST_DIR}/WordKernels.cmake")
 
 # Generates <okuread/directml/NAME_dxil.hpp> for every OCR shader and makes
 # them available to target's sources.
@@ -31,16 +32,21 @@ function(okuread_directml_shaders target)
       ocr_proposal_boxes
       ocr_recognize_rectify
       ocr_recognize_argmax
-      ocr_word_palette)
+      ocr_word_palette
+      ${OKUREAD_WORD_SHADERS})
       set(_source "${_root}/src/vulkan/shaders/${_name}.comp")
       set(_header "${CMAKE_BINARY_DIR}/generated/okuread/directml/${_name}_dxil.hpp")
+      set(_parts)
+      if(_name IN_LIST OKUREAD_WORD_SHADERS)
+        set(_parts ${OKUREAD_WORD_SHADER_PARTS})
+      endif()
       add_custom_command(
         OUTPUT "${_header}"
         COMMAND "${Python3_EXECUTABLE}" -B "${_script}"
           --glslc "${OKUREAD_GLSLC}" --spirv-cross "${OKUREAD_SPIRV_CROSS}" --dxc "${OKUREAD_DXC}"
           --source "${_source}" --symbol "${_name}"
           --work-dir "${CMAKE_BINARY_DIR}/generated/directml" --header "${_header}"
-        DEPENDS "${_source}" "${_script}"
+        DEPENDS "${_source}" "${_script}" ${_parts}
         COMMENT "Compiling DirectML shader ${_name}"
         VERBATIM)
       list(APPEND _headers "${_header}")

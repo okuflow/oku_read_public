@@ -1,0 +1,6 @@
+#version 450
+// One word per workgroup. The .glsl file also compiles as C++ for the CPU.
+#define REQUEST ColorRequest
+#include "word_buffers.glsl"
+#include "word_colors.glsl"
+void main() { measure_colors(p.first + int(gl_WorkGroupID.x)); }

@@ -74,10 +74,14 @@ OcrPipelineConfig verified_config() {
 }
 
 #if defined(OKUREAD_USE_CPU) || defined(OKUREAD_USE_AMD)
+#ifdef OKUREAD_USE_AMD
+// One choice for the whole process, from its command line.
+auto adapters=amd::Selection::Adapters::automatic;
+#endif
 // A fixed synthetic word exercises the complete installed model set without
 // capture, external fixture files or a desktop.
 #ifdef OKUREAD_USE_AMD
-bool offscreen_test(amd::Runtime::Library library = {}) {
+bool offscreen_test(amd::Runtime::Library library = {}, std::uint64_t expected_luid = 0) {
 #else
 bool offscreen_test() {
 #endif
@@ -92,7 +96,9 @@ bool offscreen_test() {
         }
     }
 #ifdef OKUREAD_USE_AMD
-    OcrPipeline pipeline(verified_config(),amd::Session::probe(std::move(library)));
+    auto adapter = amd::Session::probe(std::move(library), adapters);
+    if (expected_luid && adapter.selected().runtime.info().luid != expected_luid) return false;
+    OcrPipeline pipeline(verified_config(), std::move(adapter));
 #else
     OcrPipeline pipeline(verified_config());
 #endif
@@ -127,11 +133,14 @@ bool probe() { return cpu::Engine::supported() && cpu::Capture::supported(); }
 #ifdef OKUREAD_USE_AMD
 bool probe(amd::Selection* checked = nullptr) {
     try {
-        auto adapter = amd::Session::probe();
+        auto adapter = amd::Session::probe({},adapters);
         // Only these chips have been tested. Any other Radeon must first read
         // the test word, so that a wrong result selects another worker.
         const auto& runtime = adapter.selected().runtime;
-        if (runtime.info().architecture != "gfx1034" && !offscreen_test(runtime.driver_library()))
+        // Settings only asks about capability. Run model inference on
+        // worker startup, before readiness, on that same adapter.
+        if (checked && runtime.info().architecture != "gfx1034" &&
+            !offscreen_test(runtime.driver_library(), runtime.info().luid))
             throw amd::NoDeviceError("This Radeon could not read the test word.");
         if (checked) *checked = std::move(adapter);
         return true;
@@ -322,7 +331,7 @@ int serve(const Screens& screens) {
                 // adapter or decline a command already accepted by ORP3.
                 std::future<OcrPipeline::ModelReads> reloading;
                 if (!checked) reloading=OcrPipeline::ModelReads::during_probe(config);
-                auto adapter=checked ? std::move(*checked) : amd::Session::probe(hip_library);
+                auto adapter=checked ? std::move(*checked) : amd::Session::probe(hip_library,adapters);
                 checked.reset();
                 if (adapter.selected().runtime.info().luid!=verified_luid)
                     throw amd::NoDeviceError("The verified AMD adapter changed.");
@@ -494,6 +503,13 @@ int serve(const Screens& screens) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
+#ifdef OKUREAD_USE_AMD
+        // Settings asks with --probe if this engine can be chosen at all.
+        // --chosen follows when it was.
+        const bool chosen=argc==4 && std::wstring_view(argv[3])==L"--chosen";
+        if (chosen) --argc;
+        if (chosen || argc==2) adapters=amd::Selection::Adapters::any;
+#endif
 #if defined(OKUREAD_USE_CPU) || defined(OKUREAD_USE_AMD)
         if(argc==2 && std::wstring_view(argv[1])==L"--offscreen-self-test")
             return offscreen_test()?0:1;

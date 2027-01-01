@@ -67,7 +67,8 @@ target_link_libraries(oku_read_amd_inference PRIVATE oku_read_amd_inference_lib)
 # The HIP worker does not link ONNX Runtime or DirectML.
 add_library(oku_read_amd STATIC src/amd/engine.cpp src/amd/interop.cpp
   src/directml/context.cpp src/directml/win_capture.cpp
-  src/gpu/dictionary.cpp src/gpu/ocr_kernels.cpp src/gpu/ocr_tokens.cpp src/gpu/ocr_pipeline.cpp)
+  src/gpu/dictionary.cpp src/gpu/ocr_kernels.cpp src/gpu/ocr_tokens.cpp src/gpu/ocr_pipeline.cpp
+  src/gpu/word_kernels.cpp ${OKUREAD_WORD_SOURCES})
 target_compile_definitions(oku_read_amd PUBLIC OKUREAD_USE_AMD=1 OKUREAD_USE_D3D12=1)
 target_include_directories(oku_read_amd PUBLIC src/directml src/gpu)
 target_link_libraries(oku_read_amd PUBLIC oku_read_amd_inference_lib oku_read_native_decoder d3d11 d3d12 dxgi windowsapp)

@@ -57,9 +57,13 @@ enum class OcrEngine : unsigned
     cuda = 1,
     directml = 2,
     vulkan = 3,
-    cpu = 4
+    cpu = 4,
+    amd = 5
 };
-inline constexpr unsigned ocr_engine_count = 5;
+inline constexpr unsigned ocr_engine_count = 6;
+// The order on screen and in the automatic choice. The IDs are stored values.
+inline constexpr std::array<OcrEngine, ocr_engine_count> ocr_engine_order{
+    OcrEngine::automatic, OcrEngine::cuda, OcrEngine::amd, OcrEngine::directml, OcrEngine::vulkan, OcrEngine::cpu};
 inline constexpr unsigned default_ocr_engines_mask = 1U << static_cast<unsigned>(OcrEngine::automatic);
 inline constexpr unsigned all_ocr_engines_mask = (1U << ocr_engine_count) - 1U;
 // A zero probe result is pending. A finished probe always includes Automatic.
@@ -67,9 +71,9 @@ constexpr unsigned engine_availability(unsigned mask) noexcept {
     return mask ? (mask & all_ocr_engines_mask) | default_ocr_engines_mask : 0U;
 }
 inline constexpr std::array<const wchar_t *, ocr_engine_count> ocr_engine_labels{
-    L"Automatic", L"CUDA/TensorRT", L"DirectML", L"Vulkan", L"CPU"};
+    L"Automatic", L"CUDA/TensorRT", L"DirectML", L"Vulkan", L"CPU", L"AMD HIP"};
 inline constexpr std::array<std::string_view, ocr_engine_count> ocr_engine_names{
-    "automatic", "cuda", "directml", "vulkan", "cpu"};
+    "automatic", "cuda", "directml", "vulkan", "cpu", "amd"};
 struct UiSettings
 {
     std::int64_t interval_ms{3000}, gpu_ms{60000}, memory_ms{900000};

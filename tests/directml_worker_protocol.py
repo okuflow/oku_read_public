@@ -44,6 +44,26 @@ def receive(worker, kind: int, token=(0, 0), *, strict_startup: bool = False) ->
         return payload
 
 
+def check_appearance(source: bytes) -> None:
+    # OLS5/6 carry the measured quad. "Open" is black on flat white
+    # paper, so it should also have a mask after the real app decoder.
+    version, lines, length = struct.unpack_from("<III", source)
+    require(version in (0x35534C4F, 0x36534C4F) and lines >= 2, "Missing drawing metadata")
+    flags, ink, paper, drawing, geometry = struct.unpack_from("<5I", source, 12 + length)
+    require(flags == 3 and ink < paper and drawing == 0 and geometry & 1,
+            f"Missing flat paper or ink fit on Open: {flags=}, {ink=}, {paper=}, {drawing=}, {geometry=}")
+    start = source.find(b"OIC2", 12 + length)
+    require(start >= 0, "The decoded document has no ink covers")
+    size, width, height, cell, kind = struct.unpack_from("<IHHBB", source, start + 4)
+    stride = (width + 7) // 8
+    require(width and height and cell == 0 and kind in (1, 2, 3) and size == 20 + stride * height + 3,
+            "Expected a single paper colour behind Open")
+    mask = source[start + 28:start + 28 + stride * height]
+    require(0 < sum(byte.bit_count() for byte in mask) < width * height, "Cover must select only the ink")
+    require(source[start + 8 + size - 3:start + 8 + size] == paper.to_bytes(3, "big"),
+            "Cover does not match the measured paper")
+
+
 def check(exe: Path, decoder: Path, source: Path) -> None:
     # This development-only mode has a fixed synthetic two-monitor inventory.
     # No argument used in this test can enter the live worker path.
@@ -86,14 +106,7 @@ def check(exe: Path, decoder: Path, source: Path) -> None:
                                      timeout=10, check=True, creationflags=subprocess.CREATE_NO_WINDOW).stdout
             magic, size, count, _, _, words, _, _, session, request = struct.unpack_from("<8IQQ", decoded)
             require(magic == 0x314E414F and (session, request) == token, "Bad app document authority")
-            # The first line is upright black text on uniform paper. Read
-            # its first palette and drawing state after the length-framed line.
-            source = decoded[48:48 + size]
-            version, lines, length = struct.unpack_from("<III", source)
-            require(0x34534C4F <= version <= 0x36534C4F and lines >= 2, "Missing drawing metadata")
-            flags, ink, paper, drawing = struct.unpack_from("<IIII", source, 12 + length)
-            require(flags == 1 and ink < paper and drawing in (4, 5),
-                    "Expected measured colors and approximate drawing without fill authority")
+            check_appearance(decoded[48:48 + size])
             text = decoded[48 + size:].decode("utf-16le")
             require(len(text) == count and words >= 8 and text.count("Open the calendar") == 2,
                     "Both screens must reach the Read document")

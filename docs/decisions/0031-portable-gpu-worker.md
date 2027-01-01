@@ -32,7 +32,9 @@ deployment need independent qualification. OCR workers stay offline.
 ### Windows HIP worker
 
 The [AMD worker](../../tools/amd/README.md) is an Automatic candidate
-between TensorRT and DirectML in the x64 packages. It requires a compatible
+between TensorRT and DirectML in the x64 packages. Settings also offers
+AMD HIP explicitly when its capability probe succeeds. The worker searches
+past other vendors in Windows GPU preference order. It requires a compatible
 system HIP runtime and a D3D12 adapter whose LUID matches the HIP device.
 The worker tests actual arithmetic and shared memory transfers before
 readiness. The application and decoder load no HIP code. Existing engine
@@ -105,9 +107,23 @@ and output buffers on the compute queue, with mixed FP16 inside fixed-shape
 graphs. CPU provider fallback is disabled. Vulkan uses ncnn FP16 storage
 with FP32 arithmetic and groups single-image graphs into submissions. Each
 path reuses page scratch and reads back compact status, boxes, tokens and
-optional palettes. Reading remains independent of drawing eligibility.
-Estimated colors permit approximate drawing without granting ink-fit or
-flat-background authority.
+bounded word appearance records. Reading remains independent of drawing
+eligibility.
+
+### Cover original letters
+
+The portable engines now fit the source ink and measure foreground,
+background, outline, stroke weight and letter positions. They share the
+host rules in `word_appearance.hpp` with the CUDA pipeline. AMD and DirectML
+run the appearance shaders on their D3D12 compute adapter. Vulkan compiles
+the same sources to SPIR-V. CPU runs the same calculations on its own page.
+Only compact results, including per-word ink masks and the corresponding
+paper colors, pass to the overlay. No GPU worker downloads the screen.
+
+The overlay uses those masks when **Cover original letters** is on. Toggling
+the setting redraws the current snapshot without another read. Words without
+a reliable fit can still use the earlier height and color estimates below.
+Those estimates alone never grant ink-fit or flat-background authority.
 
 ### Reading order without an ink fit
 
@@ -116,7 +132,7 @@ detector's box, which is about twice as tall as its letters. Row, gap and size
 rules therefore merged neighboring lines. Many small or tilted words also had
 no paper color to separate two panes, and tilted words lost their direction.
 
-One pass now samples each word in its own rotated frame. It returns ink and
+The original portable pass samples each word in its own rotated frame. It returns ink and
 paper colors and the rows that hold ink (`ocr_word_palette.comp`, with the same
 steps in `src/cpu/kernels.cpp`). The box then shrinks to the ink height. Words
 within one pixel of a privacy mask are skipped. If no word of a snapshot has

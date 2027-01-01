@@ -1,5 +1,5 @@
 #pragma once
-#include "pipeline.hpp"
+#include "ocr_word.hpp"
 #include <span>
 #include <unordered_map>
 

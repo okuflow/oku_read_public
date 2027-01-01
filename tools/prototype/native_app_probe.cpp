@@ -705,7 +705,7 @@ int wmain(int argc,wchar_t** argv){
             require(read && advanced && GetDlgItem(popup,1011),"Advanced actions are missing from Settings.");
             if(!IsWindowVisible(read)){
                 require(IsWindowVisible(GetDlgItem(popup,1117)) && IsWindowVisible(GetDlgItem(popup,1118)),"Screenshots option must be visible in top-level Settings.");
-                require(!IsWindowVisible(GetDlgItem(popup,1152)) && !IsWindowVisible(GetDlgItem(popup,1157)),"OCR engine option must be hidden while Advanced is collapsed.");
+                require(!IsWindowVisible(GetDlgItem(popup,1152)) && !IsWindowVisible(GetDlgItem(popup,1158)),"OCR engine option must be hidden while Advanced is collapsed.");
                 require(advanced_hint && IsWindowVisible(advanced_hint),"Collapsed Advanced hint is missing.");
                 const auto hint=element(client.get(),advanced_hint);
                 require(name(hint.get())==L"Read document ("+document_chord+L"), OCR engine, model memory","Advanced hint differs.");
@@ -720,9 +720,9 @@ int wmain(int argc,wchar_t** argv){
                 winrt::check_hresult(action->Invoke());
             }
             // Advanced hides its hint, lays out and then shows its contents in another process. Wait for all of it.
-            const auto advanced_shown=[&]{return IsWindowVisible(read) && IsWindowVisible(GetDlgItem(popup,1011)) && IsWindowVisible(GetDlgItem(popup,1152)) && IsWindowVisible(GetDlgItem(popup,1157)) && IsWindowVisible(GetDlgItem(popup,1107)) && !IsWindowVisible(advanced_hint);};
+            const auto advanced_shown=[&]{return IsWindowVisible(read) && IsWindowVisible(GetDlgItem(popup,1011)) && IsWindowVisible(GetDlgItem(popup,1152)) && IsWindowVisible(GetDlgItem(popup,1158)) && IsWindowVisible(GetDlgItem(popup,1107)) && !IsWindowVisible(advanced_hint);};
             for(unsigned attempt=0;attempt<400 && !advanced_shown();++attempt)Sleep(5);
-            require(IsWindowVisible(read) && IsWindowVisible(GetDlgItem(popup,1011)) && IsWindowVisible(GetDlgItem(popup,1152)) && IsWindowVisible(GetDlgItem(popup,1157)),"Advanced did not reveal Read, model state and OCR engine.");
+            require(IsWindowVisible(read) && IsWindowVisible(GetDlgItem(popup,1011)) && IsWindowVisible(GetDlgItem(popup,1152)) && IsWindowVisible(GetDlgItem(popup,1158)),"Advanced did not reveal Read, model state and OCR engine.");
             require(!IsWindowVisible(advanced_hint),"Collapsed hint is still visible after expanding.");
             const auto read_value=element(client.get(),read);Text accelerator,help;
             winrt::check_hresult(read_value->get_CurrentAcceleratorKey(&accelerator.value));
@@ -769,9 +769,9 @@ int wmain(int argc,wchar_t** argv){
             const bool polite=live.vt==VT_I4 && live.lVal==1;
             VariantClear(&live);
             require(polite,"Startup feedback is missing its polite live setting.");
-            const auto engine_hwnd=GetDlgItem(popup,1152),engine_hint_hwnd=GetDlgItem(popup,1157);
+            const auto engine_hwnd=GetDlgItem(popup,1152),engine_hint_hwnd=GetDlgItem(popup,1158);
             const auto engine=element(client.get(),engine_hwnd);
-            for (int i=0;i<5;++i) {
+            for (int i=0;i<6;++i) {
                 const auto radio=GetDlgItem(popup,1152+i);
                 auto option=element(client.get(),radio);
                 CONTROLTYPEID type{};BOOL enabled{};
@@ -789,7 +789,7 @@ int wmain(int argc,wchar_t** argv){
             const bool engine_polite=engine_live.vt==VT_I4 && engine_live.lVal==1;
             VariantClear(&engine_live);
             require(engine_polite && !name(engine_hint.get()).empty(),"OCR engine status is missing its polite live setting.");
-            rects_sound(popup,{1101,1102,1115,1116,1150,1151,1117,1118,1110,1108,1111,1152,1153,1154,1155,1156,1157,1103,1104,1106,1008,1105},true);
+            rects_sound(popup,{1101,1102,1115,1116,1150,1151,1117,1118,1110,1108,1111,1152,1153,1154,1155,1156,1157,1158,1103,1104,1106,1008,1105},true);
             RECT frame{};GetWindowRect(popup,&frame);for(const auto id:{1101,1104,1008,1105}){RECT box{};GetWindowRect(GetDlgItem(popup,id),&box);if(!(GetWindowLongPtrW(popup,GWL_STYLE)&WS_VSCROLL))require(box.top>=frame.top && box.left>=frame.left && box.right<=frame.right,"Settings control is clipped.");}
             std::puts("{\"event\":\"native_settings_uia\",\"passed\":true}");return 0;
         }

@@ -14,6 +14,7 @@
 #include <future>
 #include <thread>
 #endif
+#include "appearance.hpp"
 #include "candidate_merge.hpp"
 #include "character_kind.hpp"
 #include "large_type.hpp"
@@ -670,6 +671,7 @@ void OcrPipeline::prepare_screen(int width, int height) {
     detector();
     recognizer();
     small();
+    (void)word_kernels_.get();
 }
 
 bool OcrPipeline::trim_to_budget() noexcept {
@@ -773,6 +775,7 @@ struct OcrPipeline::Page {
 #endif
     std::vector<prototype::gpu::Region> masks;
     std::vector<prototype::Candidate> candidates;
+    std::vector<prototype::gpu::Quad> lines; // reading direction, per Word::line
     OcrPageResult result;
 #ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
     std::optional<amd::layout::Marks> marks{};
@@ -881,10 +884,10 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
 #ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
     const auto masks = privacy.empty() ? PrivacyBuffer{} : kernels_.upload_privacy(privacy);
     Page page{pixels, width, height, scale, normalize_labels, cancelled,
-              privacy.empty() ? no_masks_ : masks, {}, {}, {}};
+              privacy.empty() ? no_masks_ : masks, {}, {}, {}, {}};
 #else
     Page page{pixels, width, height, scale, normalize_labels, cancelled,
-              kernels_.upload_privacy(privacy), {}, {}, {}};
+              kernels_.upload_privacy(privacy), {}, {}, {}, {}};
 #endif
     page.masks.reserve(privacy.size());
     for (const auto& r : privacy) {
@@ -922,39 +925,7 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
         recognize(page);
     }
     throw_if_cancelled(cancelled);
-    // Color and ink height are advisory. Never confer replacement or
-    // flat-paper authority. No sample may come from a protected pixel, so
-    // skip a word within a pixel of a mask.
-    std::vector<WordFrame> frames;
-    std::vector<prototype::Word*> selected;
-    for (auto& word : page.result.words) {
-        if (word.needs_verification || word.from_curve || frames.size() == 65535) continue;
-        const auto b = prototype::bounds(word.quad.data());
-        if (std::ranges::any_of(page.masks, [&](const auto& mask) {
-                return b.right + 1 > static_cast<float>(mask.x) && b.bottom + 1 > static_cast<float>(mask.y) &&
-                       b.left - 1 < static_cast<float>(mask.x + mask.width) && b.top - 1 < static_cast<float>(mask.y + mask.height);
-            })) continue;
-        const auto frame = word_frame(word.quad);
-        if (!frame.valid()) continue;
-        frames.push_back(frame);
-        selected.push_back(&word);
-    }
-#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
-    const auto* retired = page.simple_layout() ? &page.reusable.scratch.packed : nullptr;
-    const auto inks = kernels_.measure_words(pixels, width, height, frames, retired, page.simple_layout());
-#else
-    const auto inks = kernels_.measure_words(pixels, width, height, frames);
-#endif
-    for (std::size_t i = 0; i < inks.size(); ++i) {
-        if (!inks[i].valid()) continue;
-        auto& dst = selected[i]->colors;
-        for (int c = 0; c < 3; ++c) {
-            dst.foreground[c] = (inks[i].ink >> (16 - c * 8)) & 255u;
-            dst.background[c] = (inks[i].paper >> (16 - c * 8)) & 255u;
-        }
-        dst.valid = 1;
-        fit_height(selected[i]->quad, ink_rows(inks[i], frames[i].rows), frames[i].rows);
-    }
+    measure_words(page);
 #ifdef OKUREAD_USE_AMD
     // Keep a cleared allocation only under the same headroom as a full
     // recognition batch. Exceptions and cancellations take the discard path.
@@ -966,6 +937,54 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
 #endif
 #endif
     return std::move(page.result);
+}
+
+void OcrPipeline::measure_words(Page& page) const {
+    const auto start = std::chrono::steady_clock::now();
+    auto& words = page.result.words;
+    // Where no search finds a word's exact ink, take its color and height from
+    // a simple vote. This never confers replacement or flat-paper authority.
+    // No sample may come from a protected pixel, so skip a word within a pixel
+    // of a mask.
+    const auto approximate = [&](std::span<prototype::Word* const> unfitted) {
+        std::vector<WordFrame> frames;
+        std::vector<prototype::Word*> selected;
+        for (auto* word : unfitted) {
+            if (word->needs_verification || word->from_curve || frames.size() == 65535) continue;
+            const auto b = prototype::bounds(word->quad.data());
+            if (std::ranges::any_of(page.masks, [&](const auto& mask) {
+                    return b.right + 1 > static_cast<float>(mask.x) && b.bottom + 1 > static_cast<float>(mask.y) &&
+                           b.left - 1 < static_cast<float>(mask.x + mask.width) && b.top - 1 < static_cast<float>(mask.y + mask.height);
+                })) continue;
+            const auto frame = word_frame(word->quad);
+            if (!frame.valid()) continue;
+            frames.push_back(frame);
+            selected.push_back(word);
+        }
+#ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
+        const auto* retired = page.simple_layout() ? &page.reusable.scratch.packed : nullptr;
+        const auto inks = kernels_.measure_words(page.pixels, page.width, page.height, frames, retired, page.simple_layout());
+#else
+        const auto inks = kernels_.measure_words(page.pixels, page.width, page.height, frames);
+#endif
+        for (std::size_t i = 0; i < inks.size(); ++i) {
+            if (!inks[i].valid()) continue;
+            fit_height(selected[i]->quad, ink_rows(inks[i], frames[i].rows), frames[i].rows);
+            auto& dst = selected[i]->colors;
+            if (dst.valid == 1) continue;
+            for (int c = 0; c < 3; ++c) {
+                dst.foreground[c] = (inks[i].ink >> (16 - c * 8)) & 255u;
+                dst.background[c] = (inks[i].paper >> (16 - c * 8)) & 255u;
+            }
+            dst.valid = 1;
+        }
+    };
+    const auto read = words.size();
+    measure_appearance(word_kernels_.get(),
+                       {{&page.pixels, page.width, page.height, &page.privacy}, page.lines, page.masks,
+                        [&] { throw_if_cancelled(page.cancelled); }, approximate}, words);
+    if (words.size() != read) page.result.reading_text = format_plain_reading_text(words);
+    page.result.timing.ink_ms += elapsed_ms(start);
 }
 
 // One detector input: a tile of the page at scale / divisor, or a sheet with
@@ -1711,6 +1730,8 @@ void OcrPipeline::recognize(Page& page) const {
     const auto ordered = order_candidates_into_lines(page.candidates);
     // Keep per-line axis basis for sorting words along their own baseline.
     std::vector<OrderedCandidate> line_meta = ordered;
+    page.lines.clear();
+    for (const auto& line : ordered) page.lines.push_back(line.candidate.quad);
 
     std::vector<prototype::Word> raw_words;
     prototype::Index word_index;
@@ -2207,6 +2228,7 @@ void OcrPipeline::recognize(Page& page) const {
         line.oy = quad.xy[1];
         line.ux = (quad.xy[2] - quad.xy[0]) / w;
         line.uy = (quad.xy[3] - quad.xy[1]) / w;
+        page.lines[lines[i]] = quad;
     };
     for (std::size_t i = 0; i < windows; ++i) readings[i] = decode(i, ordered[lines[i]].line, &cuts[i]);
     for (const auto i : turned) adopt(i, frames[i]);
@@ -2291,13 +2313,6 @@ void OcrPipeline::recognize(Page& page) const {
             }
 
             auto accept_word = [&](prototype::Word&& w) {
-                // This path has no GPU ink-fit pass yet: stay
-                // honest about drawing authority so oku_read_native_decoder
-                // retains readable text without fabricating replacement boxes.
-                w.geometry_valid = false;
-                w.ink_fitted = false;
-                w.independently_qualified_rectangle = false;
-                w.colors.valid = 0;
                 if (weak_rotated_line) {
                     w.needs_verification = true;
                 }

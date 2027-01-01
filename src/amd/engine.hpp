@@ -13,11 +13,18 @@ namespace okuread::amd {
 // again after each adapter probe can dominate a cold read.
 class Selection {
 public:
+    // Automatic leaves graphics integrated in the processor alone while the
+    // PC has a faster card of another vendor. The user's own choice of this
+    // engine accepts any supported AMD adapter.
+    enum class Adapters { automatic, any };
+    Selection() = default;
+    explicit Selection(Adapters adapters) noexcept : adapters_(adapters) {}
     [[nodiscard]] directml::Context make_context(Runtime::Library library = {});
     [[nodiscard]] Program& selected() const;
 
 private:
     friend class Session;
+    Adapters adapters_{Adapters::automatic};
     std::unique_ptr<Runtime> selected_;
     std::unique_ptr<Program> program_;
     Microsoft::WRL::ComPtr<ID3D12Device> verified_device_;
@@ -27,7 +34,8 @@ class Session {
 public:
     Session(const Selection& selection, const directml::Context& context);
     // Synthetic pre-readiness check. Does not open a capture or load models.
-    [[nodiscard]] static Selection probe(Runtime::Library library = {});
+    [[nodiscard]] static Selection probe(Runtime::Library library = {},
+                                         Selection::Adapters adapters = Selection::Adapters::automatic);
     // Shared neural network tensors only. The caller owns the buffers
     // during a read. A session may retain the fully cleared allocation.
     struct TensorBuffers {

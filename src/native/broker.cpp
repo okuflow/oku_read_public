@@ -60,7 +60,7 @@ void Broker::probe_workers() noexcept {
     unsigned mask=1;
     for (const auto* candidate:accelerator::candidates(accelerator::compiled,false)) {
         if(stopping_)return;
-        if(!candidate || !candidate->selectable())continue;
+        if(!candidate)continue;
         try {
             if(!driver_present(*candidate))continue;
             Process probe(directory_/candidate->executable,L"--probe");
@@ -141,15 +141,15 @@ void Broker::run() noexcept {
         if(selected)SetPropW(owner_,L"OkuRead.App.Accelerator",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(selected->backend)));
         else RemovePropW(owner_,L"OkuRead.App.Accelerator");
         // Refresh the existing Settings live region on the UI thread even
-        // though the set of manually selectable engines has not changed.
+        // though the set of available engines has not changed.
         if constexpr(accelerator::compiled.amd)
             if(fixture_.empty() && (selected || worker_ready))PostMessageW(owner_,backend_availability_message,0,0);
     };
     const auto stop_worker=[&](){publish_backend(nullptr);worker.reset();worker_ready=false;scheduled_hint_active=false;capture_targets=false;input.clear();retired.reset();deadline_.cancel();residence.released_all();location(0);SetPropW(owner_,L"OkuRead.App.WorkerPid",nullptr);SetPropW(owner_,L"OkuRead.App.ModelsPreloaded",nullptr);};
     unsigned selection=preferred_.load();
     bool exhausted{};
-    // HIP is automatic-only, including the tail after an unavailable
-    // explicit choice. Never replay a command or change the saved choice.
+    // HIP also follows an unavailable explicit choice of another engine.
+    // Never replay a command or change the saved choice.
     bool awaiting_ready{},ignore_idle_exit{};
     accelerator::AmdAvailability amd_state;
     const auto amd_active=[&](){
@@ -200,7 +200,10 @@ void Broker::run() noexcept {
                 if(error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND)continue;
             }
             try{
-                worker=std::make_unique<Process>(executable,args);
+                // Automatic leaves slower integrated AMD graphics alone. An
+                // explicit choice may use any AMD adapter in the PC.
+                const bool chosen=amd_active() && selection==static_cast<unsigned>(accelerator::Backend::amd);
+                worker=std::make_unique<Process>(executable,chosen?args+L" --chosen":args);
             }catch(const Process::ImageRejected&){
                 // No child exists to report an exit code. Fail this request
                 // normally, and exclude only a rejected automatic candidate.

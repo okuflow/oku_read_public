@@ -139,25 +139,30 @@ void Buffer::download(void* data, std::size_t bytes, std::size_t offset) const {
     else ctx_->download(*this, data, bytes, offset);
 }
 
-Context::Context(const DeviceFilter& accept, std::uint32_t preferred_vendor, const BeginDiscovery& begin) {
+Context::Context(const DeviceFilter& accept, const Vendor& vendor) {
     ComPtr<IDXGIFactory6> factory;
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))))
         throw NoDeviceError("DXGI 1.6 is unavailable.");
     ComPtr<IDXGIAdapter1> adapter;
+    bool first = true;
     for (UINT i = 0; SUCCEEDED(factory->EnumAdapterByGpuPreference(
              i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(adapter.ReleaseAndGetAddressOf()))); ++i) {
         DXGI_ADAPTER_DESC1 desc{};
         ComPtr<ID3D12Device> device;
         if (FAILED(adapter->GetDesc1(&desc)) || !is_hardware(desc)) continue;
-        if (preferred_vendor && desc.VendorId != preferred_vendor) break;
-        if (preferred_vendor && begin) begin(desc.AdapterLuid);
+        const auto candidate = vendor.candidate(desc.VendorId, std::exchange(first, false));
+        if (candidate == Vendor::Candidate::skip) continue;
+        const auto begin = [&] { if (vendor.begin) vendor.begin(desc.AdapterLuid); };
+        if (candidate == Vendor::Candidate::any) begin();
         if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) ||
-            !supports_shader_model_6(device.Get()) || (accept && !accept(device.Get()))) {
-            if (preferred_vendor) break;
-            continue;
-        }
+            !supports_shader_model_6(device.Get())) continue;
         D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
-        (void)device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture));
+        const auto status = device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture));
+        if (candidate == Vendor::Candidate::discrete_only) {
+            if (FAILED(status) || architecture.UMA) continue;
+            begin();
+        }
+        if (accept && !accept(device.Get())) continue;
         info_ = {to_utf8(desc.Description), desc.VendorId, desc.DeviceId,
                  desc.DedicatedVideoMemory, desc.AdapterLuid, architecture.UMA != FALSE};
         (void)adapter.As(&adapter_);

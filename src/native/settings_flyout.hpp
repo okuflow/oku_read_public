@@ -56,6 +56,7 @@ inline constexpr wchar_t screenshots_help[] =
     L"Lets screenshots, recordings and screen sharing show the text OkuRead draws. Turns off when OkuRead quits. OkuRead saves no picture.";
 inline constexpr wchar_t ocr_engine_help[] =
     L"Choose which compatible engine reads text on this PC. Unavailable engines are disabled. CUDA/TensorRT requires a compatible NVIDIA GPU and driver. "
+    L"AMD HIP requires a compatible Radeon and driver. "
     L"CPU temporarily copies the screen image to system RAM only and never writes it to disk. "
     L"Changes take effect on the next read.";
 [[nodiscard]] inline std::wstring ocr_engine_line(prototype::OcrEngine selected, unsigned available_mask)
@@ -75,6 +76,8 @@ inline constexpr wchar_t ocr_engine_help[] =
         return L"Automatic. Picks the best compatible engine on this PC. CPU temporarily copies the screen image to system RAM only, never to disk. Changes take effect on the next read.";
     case prototype::OcrEngine::cuda:
         return L"CUDA/TensorRT. Runs OCR on an NVIDIA GPU. Changes take effect on the next read.";
+    case prototype::OcrEngine::amd:
+        return L"AMD HIP. Runs OCR on an AMD GPU, also when a different GPU drives the screen. Changes take effect on the next read.";
     case prototype::OcrEngine::directml:
         return L"DirectML. Runs OCR on a DirectX 12 GPU. Changes take effect on the next read.";
     case prototype::OcrEngine::vulkan:

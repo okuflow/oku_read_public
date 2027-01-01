@@ -883,11 +883,11 @@ def _case_settings_persist(h: Harness):
         u.SendMessageW(item, 0x014e, index, 0)
         u.SendMessageW(hwnd, 0x0111, control | (1 << 16), item)
     def engine_states(hwnd):
-        return [bool(u.IsWindowEnabled(u.GetDlgItem(hwnd, 1152 + i))) for i in range(5)]
+        return [bool(u.IsWindowEnabled(u.GetDlgItem(hwnd, 1152 + i))) for i in range(6)]
     def select_engine(hwnd, index):
         u.SendMessageW(u.GetDlgItem(hwnd, 1152 + index), 0x00f5, 0, 0)  # BM_CLICK
     def checked_engine(hwnd):
-        return [i for i in range(5) if u.SendMessageW(u.GetDlgItem(hwnd, 1152 + i), 0x00f0, 0, 0)]
+        return [i for i in range(6) if u.SendMessageW(u.GetDlgItem(hwnd, 1152 + i), 0x00f0, 0, 0)]
     h.inspect('--invoke', '1007')
     hwnd = popup()
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1101), 0x0147, 0, 0) == 6
@@ -907,14 +907,14 @@ def _case_settings_persist(h: Harness):
     # All choices stay visible. Availability changes enable only compatible engines.
     u.SendMessageW(hwnd, 0x0111, 1109, 0)
     h.wait(lambda: u.IsWindowVisible(u.GetDlgItem(hwnd, 1152)))
-    assert [h.text_of(u.GetDlgItem(hwnd, 1152 + i)).split(' (')[0] for i in range(5)] == [
-        'Automatic', 'CUDA/TensorRT', 'DirectML', 'Vulkan', 'CPU']
+    assert [h.text_of(u.GetDlgItem(hwnd, 1152 + i)).split(' (')[0] for i in range(6)] == [
+        'Automatic', 'CUDA/TensorRT', 'DirectML', 'Vulkan', 'CPU', 'AMD HIP']
     assert checked_engine(hwnd) == [0]
     avail_msg = h.prop(h.root, 'OkuRead.Test.BackendAvailabilityMessage')
     assert avail_msg > 0x8000
     u.SetPropW(h.root, 'OkuRead.Test.AvailableBackends', 0b10101)
     u.PostMessageW(h.root, avail_msg, 0, 0)
-    h.wait(lambda: engine_states(hwnd) == [True, False, True, False, True])
+    h.wait(lambda: engine_states(hwnd) == [True, False, True, False, True, False])
     assert u.IsWindowVisible(u.GetDlgItem(hwnd, 1153))
     # A disabled CUDA control and a forged selection message both leave Automatic checked.
     u.SendMessageW(hwnd, 0x0111, 1153, u.GetDlgItem(hwnd, 1153))
@@ -926,7 +926,7 @@ def _case_settings_persist(h: Harness):
         assert u.PostMessageW(u.GetDlgItem(hwnd, current), 0x0100, 0x28, 0)
         h.wait(lambda: checked_engine(hwnd) == [expected] and h.focused() == u.GetDlgItem(hwnd, 1152 + expected))
     h.wait(lambda: b'ocr_engine=cpu\n' in h.settings_file.read_bytes() and h.prop(h.root, 'OkuRead.App.PreferredBackend') == 4)
-    cpu_hint = h.text_of(u.GetDlgItem(hwnd, 1157))
+    cpu_hint = h.text_of(u.GetDlgItem(hwnd, 1158))
     assert 'RAM' in cpu_hint and 'disk' in cpu_hint and 'next read' in cpu_hint
     item = u.GetDlgItem(hwnd, 1110)
     u.SendMessageW(item, 0x00f1, 0, 0)
@@ -967,13 +967,16 @@ def _case_settings_persist(h: Harness):
     assert 'ocr_engine=cpu' in import_text().splitlines()
     u.SendMessageW(hwnd, 0x0111, 1109, 0)
     h.wait(lambda: u.IsWindowVisible(u.GetDlgItem(hwnd, 1152)))
-    assert engine_states(hwnd) == [True, False, False, False, False] and checked_engine(hwnd) == [0]
-    assert 'CPU is not available' in h.text_of(u.GetDlgItem(hwnd, 1157))
+    assert engine_states(hwnd) == [True, False, False, False, False, False] and checked_engine(hwnd) == [0]
+    assert 'CPU is not available' in h.text_of(u.GetDlgItem(hwnd, 1158))
     # Async compatibility update restores the saved CPU selection while open.
-    u.SetPropW(h.root, 'OkuRead.Test.AvailableBackends', 0b11111)
+    u.SetPropW(h.root, 'OkuRead.Test.AvailableBackends', 0b111111)
     u.PostMessageW(h.root, avail_msg, 0, 0)
     h.wait(lambda: all(engine_states(hwnd)) and checked_engine(hwnd) == [4])
-    assert 'RAM' in h.text_of(u.GetDlgItem(hwnd, 1157))
+    assert 'RAM' in h.text_of(u.GetDlgItem(hwnd, 1158))
+    select_engine(hwnd, 5)
+    h.wait(lambda: b'ocr_engine=amd\n' in h.settings_file.read_bytes() and h.prop(h.root, 'OkuRead.App.PreferredBackend') == 5)
+    assert 'AMD GPU' in h.text_of(u.GetDlgItem(hwnd, 1158))
     select_engine(hwnd, 2)
     h.wait(lambda: b'ocr_engine=directml\n' in h.settings_file.read_bytes() and h.prop(h.root, 'OkuRead.App.PreferredBackend') == 2)
     select_engine(hwnd, 0)

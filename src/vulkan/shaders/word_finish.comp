@@ -1,0 +1,7 @@
+#version 450
+// One word per workgroup.
+#define REQUEST FitRequest
+#define WORD_FIT
+#include "word_buffers.glsl"
+#include "word_finish.glsl"
+void main() { finish_word(p.first + int(gl_WorkGroupID.x)); }

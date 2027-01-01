@@ -75,11 +75,12 @@ retain their own license terms, which are included in the installation.
   compatible driver with support for sharing images with Direct3D 11.
 - CUDA with TensorRT needs a compatible NVIDIA RTX GPU and driver.
 - AMD HIP needs a Radeon RX 6000, RX 7000 or RX 9000 card, or Radeon graphics
-  of the same generations in a processor, and a current AMD driver. Leave the
-  OCR engine on **Automatic** to use it. Only the Radeon RX 6400 and RX 6500 XT
-  have been tested. On any other Radeon the engine first reads a test word and
-  OkuRead continues with DirectML if the result is wrong. To avoid AMD HIP,
-  select DirectML.
+  of the same generations in a processor, and a current AMD driver. You can
+  choose **AMD HIP** in **Settings → Advanced → OCR engine** even when another
+  GPU drives the screen. **Automatic** tries CUDA first when available.
+  Testing covers the Radeon RX 6400 and RX 6500 XT. On other Radeon GPUs
+  the engine first reads a test word. A failed check lets OkuRead try the
+  next compatible engine.
 - Hybrid laptop support remains experimental. The built-in panel can
   stay connected to Intel or AMD graphics. The CUDA engine asks Windows to deliver
   the screen image to the NVIDIA GPU for recognition. This still needs a
@@ -114,9 +115,9 @@ retain their own license terms, which are included in the installation.
 - **Settings → Use extra models for faster reading:** on by default for CUDA. Uses the
   smaller Tiny/Small models alongside Medium and more GPU memory; off uses the
   Medium-only path. Reading can differ slightly between the two.
-- **Settings → Cover original letters:** on by default. Draws a fill behind the
-  replacement text so the original letters underneath no longer show through.
-  Off draws only the text.
+- **Settings → Cover original letters** is on by default. All OCR engines
+  can cover the original strokes beneath the replacement text. Turn this
+  setting off or on to redraw the current snapshot without reading again.
 - **Settings → Auto-hide controls:** on by default. The strip hides after five
   idle seconds following a successful read. Turn it off to keep the strip visible.
 - **Minimize controls:** hide only the strip. Replacement text and Auto remain

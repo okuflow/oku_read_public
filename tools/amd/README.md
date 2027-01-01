@@ -1,17 +1,31 @@
 # Native AMD OCR on Windows x64
 
-The x64 MSI and the x64 ZIP include this worker. Select **Automatic** in
-Settings. The active engine appears in the engine status after startup.
-Explicit DirectML, Vulkan and CPU choices still work. The presets `msvc-amd`
+The x64 MSI and the x64 ZIP include this worker. Choose **AMD HIP** under
+Settings, Advanced, OCR engine to request a compatible Radeon. **Automatic**
+tries TensorRT first, then AMD HIP, DirectML, Vulkan and CPU. Check the
+active engine in Settings after startup. The presets `msvc-amd`
 and `msvc-hybrid` build it. The other presets leave `OKUREAD_ENABLE_AMD` off.
 
 ## Device and model checks
 
-The worker considers the first high-performance hardware adapter. It must be
-an AMD adapter with Shader Model 6 and a single D3D12 node. The HIP device
-must have the same nonzero Windows adapter LUID, a matching embedded code
-object, wave32 and sufficient workgroup and shared memory capacity. A
-different GPU driving a monitor can still prevent capture.
+The worker searches hardware adapters in Windows high-performance order,
+skipping other vendors. Automatic considers an integrated Radeon only when
+it is the first hardware adapter. An explicit choice also allows integrated
+Radeons later in the list. A candidate needs Shader Model 6 and a single
+D3D12 node. HIP must have the same nonzero Windows adapter LUID, a matching
+embedded code object, wave32 and sufficient workgroup and shared memory
+capacity. If this adapter disappears after readiness, the read fails.
+
+Windows Graphics Capture can deliver frames to a different GPU from the
+one driving the display. A Windows 11 test used a virtual display with a
+GeForce GTX 1070 first in the adapter list and a headless Radeon RX 6500 XT
+second. Both Automatic and an explicit AMD HIP selection read the display on
+the Radeon. Capture still depends on Windows and the display drivers. This
+test did not exercise an Intel display adapter.
+
+HIP runs the OCR networks. D3D12 on the same Radeon fits the ink, samples
+colors and prepares the masks for **Cover original letters**. The native
+overlay can switch the cover on or off without running OCR again.
 
 The broker skips this candidate when neither `amdhip64_7.dll` nor
 `amdhip64_6.dll` is present in the Windows system directory. The worker

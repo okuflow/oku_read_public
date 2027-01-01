@@ -6,7 +6,6 @@
 #define OKUREAD_BATCHED_INFERENCE 1
 #ifdef OKUREAD_USE_AMD
 #include "../amd/engine.hpp"
-#include <future>
 #ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
 #include "../amd/layout_scan.hpp"
 #include "../amd/tile_window.hpp"
@@ -23,11 +22,13 @@
 #include "ocr_kernels.hpp"
 #include "large_type.hpp"
 #include "ocr_word.hpp"
+#include "word_kernels.hpp"
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -59,6 +60,7 @@ struct OcrTiming {
     double rec_pre_ms{};
     double rec_infer_ms{};
     double rec_post_ms{};
+    double ink_ms{};
     double total_ms{};
 };
 
@@ -254,6 +256,7 @@ private:
         RecognitionBuffers& buffers, std::size_t begin, std::size_t remaining, int width) const;
 #endif
     void recognize(Page& page) const;
+    void measure_words(Page& page) const;
 
     mutable std::mutex mutex_; // one analysis at a time per device queue
 #ifdef OKUREAD_BATCHED_INFERENCE
@@ -272,6 +275,8 @@ private:
 #endif
     Context ctx_;
     OcrKernels kernels_;
+    // Compiled beside the models. The first page waits for what is left.
+    std::shared_future<WordKernels> word_kernels_{std::async(std::launch::async, [this] { return WordKernels(ctx_); })};
 #ifdef OKUREAD_AMD_ADAPTIVE_LAYOUT
     amd::layout::Scanner scanner_{ctx_};
     // An empty shader binding only. No mask or page can write to it.

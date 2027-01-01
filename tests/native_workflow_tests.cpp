@@ -1145,6 +1145,8 @@ void worker_selection_before_readiness()
         CHECK((order(all, 2) == Order{&portable, &tensor, &hip, &vk, &host}));
         CHECK((order(all, 3) == Order{&vk, &tensor, &hip, &portable, &host}));
         CHECK((order(all, 4) == Order{&host, &tensor, &hip, &portable, &vk}));
+        CHECK((order(all, 5) == Order{&hip, &tensor, &portable, &vk, &host}));
+        CHECK(order(original, 5) == order(original));
         CHECK(order(amd_only) == Order{&hip});
     } else {
         CHECK(order(all) == order(original));
@@ -1155,9 +1157,20 @@ void worker_selection_before_readiness()
     CHECK(order(all, 4, true) == Order{&tensor});
     CHECK(order(amd_only, 0, true) == Order{&tensor});
     CHECK(hip.executable == L"oku_read_amd_worker.exe" && !hip.wake_hints);
-    CHECK(!hip.selectable() && order(all, static_cast<unsigned>(hip.backend)) == order(all));
-    CHECK((mask(hip.backend) & all_ocr_engines_mask) == 0);
-    CHECK(engine_availability(mask(hip.backend)) == default_ocr_engines_mask);
+    CHECK((mask(hip.backend) & all_ocr_engines_mask) != 0);
+    CHECK(static_cast<unsigned>(hip.backend) == static_cast<unsigned>(OcrEngine::amd));
+    {
+        // Every engine is offered once, in the automatic order.
+        auto offered = ocr_engine_order;
+        std::size_t place = 1;
+        CHECK(offered[0] == OcrEngine::automatic);
+        for (const auto *worker : priority) {
+            if constexpr (!compiled.amd) if (offered[place] == OcrEngine::amd) ++place;
+            CHECK(static_cast<unsigned>(offered[place++]) == static_cast<unsigned>(worker->backend));
+        }
+        std::ranges::sort(offered);
+        for (unsigned id = 0; id < ocr_engine_count; ++id) CHECK(static_cast<unsigned>(offered[id]) == id);
+    }
     CHECK(static_cast<unsigned>(tensor.backend) == static_cast<unsigned>(OcrEngine::cuda));
     CHECK(static_cast<unsigned>(portable.backend) == static_cast<unsigned>(OcrEngine::directml));
     CHECK(static_cast<unsigned>(vk.backend) == static_cast<unsigned>(OcrEngine::vulkan));

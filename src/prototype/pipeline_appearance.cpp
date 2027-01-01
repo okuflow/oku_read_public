@@ -62,15 +62,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
         for(size_t i=0;i<result.words.size();++i) {
             std::copy(result.words[i].quad.begin(),result.words[i].quad.end(),original[i].xy);
             std::copy(result.words[i].search_quad.begin(),result.words[i].search_quad.end(),search[i].xy);
-            if(result.words[i].reading_fallback)gpu::SetSearchFlags(search[i],gpu::strict_foreground_fit);
-            if(!source_detached_marks(result.words[i].text))gpu::AddSearchFlags(search[i],gpu::no_detached_ink_fit);
-            const auto& text=result.words[i].text;
-            if(simple_letter_run(text)) {
-                if(result.words[i].tracked_letters)gpu::AddSearchFlags(search[i],gpu::tracked_letter_fit);
-                const auto quote=text.find(char(0x27));
-                gpu::AddSearchFlags(search[i],gpu::LetterRunFlags(static_cast<int>(text.size()),
-                    quote!=std::string::npos?static_cast<int>(quote+1):0,text.back()=='!'));
-            }
+            gpu::SetSearchFlags(search[i],ink_search_flags(result.words[i]));
             if(skip_outline_palette)gpu::AddSearchFlags(search[i],gpu::test_skip_outline_palette);
         }
         // The foreground-band retry and the peripheral retry depend on the
@@ -88,10 +80,10 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
         if(speculative.size()>speculative_ink_limit || result.words.size()+2*speculative.size()>maximum_words)speculative.clear();
         for(size_t j=0;j<speculative.size();++j) {
             const auto i=speculative[j];speculative_slot[i]=static_cast<int>(j);
-            search.push_back(search[i]);gpu::AddSearchFlags(search.back(),gpu::foreground_band_fit|gpu::strict_foreground_fit);original.push_back(original[i]);
+            search.push_back(search[i]);gpu::AddSearchFlags(search.back(),foreground_retry_fit);original.push_back(original[i]);
         }
         for(const auto i:speculative) {
-            search.push_back(search[i]);gpu::AddSearchFlags(search.back(),gpu::strict_foreground_fit|gpu::foreground_band_fit|gpu::peripheral_scene_fit);original.push_back(original[i]);
+            search.push_back(search[i]);gpu::AddSearchFlags(search.back(),peripheral_retry_fit);original.push_back(original[i]);
         }
         const auto total=static_cast<int>(search.size()),band_base=n,peripheral_base=n+static_cast<int>(speculative.size());
         p.uploads.copy(p.crops.get(),original,p.stream,"upload_word_geometry");
@@ -126,7 +118,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             const auto& word=result.words[i];const auto& fit=p.host_fits.get()[i];
             if(fit.reason!=gpu::OrientedFitReason::UnanchoredInk || !fit.propagationComplete || fit.fitted ||
                !unwarped_ink_retry_authority(word,p.host_colors.get()[i]))continue;
-            retry_indices.push_back(i);retry_search.push_back(search[i]);gpu::AddSearchFlags(retry_search.back(),gpu::foreground_band_fit|gpu::strict_foreground_fit);
+            retry_indices.push_back(i);retry_search.push_back(search[i]);gpu::AddSearchFlags(retry_search.back(),foreground_retry_fit);
             retry_original.push_back(original[i]);retry_colors.push_back(p.host_colors.get()[i]);
         }
         // Every retry candidate holds the word-only authority, so it is either
@@ -151,7 +143,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             }
             for(size_t j=0;j<retry_indices.size();++j) {
                 const auto& fit=retry_fits[j];const auto index=retry_indices[j];
-                if(fit.fitted && fit.propagationComplete && fit.reason==gpu::OrientedFitReason::Fitted){final_fits[index]=fit;recovered_fit[index]=true;}
+                if(complete_ink_fit(fit)){final_fits[index]=fit;recovered_fit[index]=true;}
                 else if(can_retry_peripheral_ink(result.words[index],p.host_colors.get()[index],final_fits[index],fit))peripheral_indices.push_back(index);
             }
         }
@@ -164,7 +156,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             retry_search.clear();retry_original.clear();retry_colors.clear();
             for(const auto index:peripheral_indices) {
                 retry_search.push_back(search[index]);
-                gpu::AddSearchFlags(retry_search.back(),gpu::strict_foreground_fit|gpu::foreground_band_fit|gpu::peripheral_scene_fit);
+                gpu::AddSearchFlags(retry_search.back(),peripheral_retry_fit);
                 retry_original.push_back(original[index]);retry_colors.push_back(p.host_colors.get()[index]);
             }
             const auto m=static_cast<int>(peripheral_indices.size());
@@ -178,7 +170,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             }
             for(size_t j=0;j<peripheral_indices.size();++j) {
                 const auto& fit=peripheral_fits[j];
-                if(fit.fitted && fit.propagationComplete && fit.reason==gpu::OrientedFitReason::Fitted){final_fits[peripheral_indices[j]]=fit;recovered_fit[peripheral_indices[j]]=true;}
+                if(complete_ink_fit(fit)){final_fits[peripheral_indices[j]]=fit;recovered_fit[peripheral_indices[j]]=true;}
             }
         }
         const double peripheral_ink_ms=elapsed_ms(peripheral_started);const auto palette_started=std::chrono::steady_clock::now();
@@ -202,7 +194,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 if(!word.geometry_valid)palette_confirmation_required[index]=true;
                 if(refuse_palette_measurement && !word.geometry_valid && word.independently_qualified_rectangle){++refused_measurements;continue;}
                 if(!measured_line_palette(measured[j],palette_windows[j]) || word.reading_fallback)continue;
-                retry_indices.push_back(j);retry_search.push_back(palette_windows[j].quad);gpu::AddSearchFlags(retry_search.back(),gpu::SearchFlags(search[index])|gpu::foreground_band_fit|gpu::strict_foreground_fit);
+                retry_indices.push_back(j);retry_search.push_back(palette_windows[j].quad);gpu::AddSearchFlags(retry_search.back(),gpu::SearchFlags(search[index])|foreground_retry_fit);
                 retry_original.push_back(original[index]);retry_colors.push_back(measured[j]);
             }
             if(!retry_indices.empty()) {
@@ -224,10 +216,8 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 }
             }
         }
-        // Outlined display text (white letters in a black outline, as on meme
-        // captions) over a bright picture: the colour pass can measure the
-        // letters' white fill as the paper and their outline as the ink, and
-        // the outline-rescue pass cannot tell that fill from paper this bright.
+        // Outlined display text over a bright picture (polarity_retry_band): the
+        // outline-rescue pass cannot tell its white fill from paper this bright.
         // The dark fit then either shrinks to about half the line or spans the
         // outline (owner screenshots 2026-12-03), and the text is drawn thin
         // and dark. Refit such large words once with the two colours swapped,
@@ -243,24 +233,15 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             std::vector<bool> expanded_retry;
             std::vector<unsigned> words_in_line(candidates.size());
             for(const auto& word:result.words)++words_in_line[word.line];
-            const auto luma=[](const int rgb[3]){return (77*rgb[0]+150*rgb[1]+29*rgb[2])/256;};
             for(size_t i=0;i<result.words.size() && retry_indices.size()<maximum_ink_masks;++i) {
                 const auto& word=result.words[i];const auto& fit=final_fits[i];const auto& c=p.host_colors.get()[i];
-                if(recovered_fit[i] || word.from_curve || c.valid!=1 || c.has_outline==1 || luma(c.foreground)>80 || luma(c.background)<224)continue;
-                if(!fit.fitted || !fit.propagationComplete || fit.reason!=gpu::OrientedFitReason::Fitted)continue;
-                const auto& s=word.search_quad;
-                const double band=std::hypot(double(s[6])-s[0],double(s[7])-s[1]);
-                if(!std::isfinite(band) || band<32)continue;
-                gpu::Colors swapped=c;
-                for(int k=0;k<3;++k){swapped.foreground[k]=c.background[k];swapped.background[k]=c.foreground[k];swapped.outline[k]=0;}
-                swapped.outline_width=0;
-                // The swapped ink is the letters' fill: bound it by fill-
-                // coloured cells in its dominant band, and let no picture
-                // patch touching the outline veto it (outline_fill_fit).
-                retry_indices.push_back(i);retry_search.push_back(search[i]);gpu::AddSearchFlags(retry_search.back(),gpu::foreground_band_fit|gpu::strict_foreground_fit|gpu::outline_fill_fit);
-                retry_original.push_back(original[i]);retry_colors.push_back(swapped);retry_band.push_back(band);
-                // A fill spans most of its letter: at least 62% of the dark fit's height.
-                retry_tall.push_back(static_cast<int>(std::ceil(.62*(fit.v1-fit.v0))));
+                if(recovered_fit[i])continue;
+                const auto band=polarity_retry_band(word,fit,c);
+                if(!band)continue;
+                const auto swapped=swapped_palette(c);
+                retry_indices.push_back(i);retry_search.push_back(search[i]);gpu::AddSearchFlags(retry_search.back(),polarity_retry_fit);
+                retry_original.push_back(original[i]);retry_colors.push_back(swapped);retry_band.push_back(*band);
+                retry_tall.push_back(polarity_fill_height(fit));
                 expanded_retry.push_back(false);
                 if(retry_indices.size()<maximum_ink_masks && words_in_line[word.line]==1 && !word.needs_verification)
                     if(const auto wide=outline_edge_search(word,candidates[word.line].quad)) {
@@ -269,7 +250,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                         const auto tall=retry_tall.back();
                         retry_indices.push_back(i);retry_search.push_back(extended);
                         retry_original.push_back(original[i]);retry_colors.push_back(swapped);
-                        retry_band.push_back(band);retry_tall.push_back(tall);expanded_retry.push_back(true);
+                        retry_band.push_back(*band);retry_tall.push_back(tall);expanded_retry.push_back(true);
                     }
             }
             if(!retry_indices.empty()) {
@@ -285,22 +266,15 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 if(cancelled())return;
                 for(size_t k=0;k<retry_indices.size();++k) {
                     const auto i=retry_indices[k];const auto& fit=p.host_fits.get()[k];const auto& old=final_fits[i];
-                    const int fills=p.host_ink_fill_offsets.get()[k],required=outline_fills_required(result.words[i].text);
+                    const int fills=p.host_ink_fill_offsets.get()[k];
                     if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"polarity_word\",\"band\":%.3f,\"old\":[%.3f,%.3f,%.3f,%.3f],\"new\":[%.3f,%.3f,%.3f,%.3f],\"fitted\":%d,\"complete\":%d,\"reason\":%d,\"tall\":%d,\"fills\":%d,\"required\":%d}\n",
-                        retry_band[k],old.u0,old.u1,old.v0,old.v1,fit.u0,fit.u1,fit.v0,fit.v1,fit.fitted,fit.propagationComplete,int(fit.reason),retry_tall[k],fills,required);
-                    if(!fit.fitted || !fit.propagationComplete || fit.reason!=gpu::OrientedFitReason::Fitted || fit.v1-fit.v0<.5*retry_band[k])continue;
-                    const bool shrunk=old.v1-old.v0<=.7*retry_band[k] && fit.v1-fit.v0>=1.25*(old.v1-old.v0) && fit.u1-fit.u0>=.9*(old.u1-old.u0);
-                    const bool outlined=fills>=required && fit.u1-fit.u0>=.8*(old.u1-old.u0);
+                        retry_band[k],old.u0,old.u1,old.v0,old.v1,fit.u0,fit.u1,fit.v0,fit.v1,fit.fitted,fit.propagationComplete,int(fit.reason),retry_tall[k],fills,outline_fills_required(result.words[i].text));
                     if(expanded_retry[k]) {
-                        // The first fit must already have verified the light
-                        // text. Expand only at a clipped edge, with a new
-                        // source proof and a materially wider foreground.
-                        const double old_width=width(search[i]);
-                        if(!recovered_fit[i] || !outlined || (old.u0>1 && old.u1<old_width-1) ||
-                           fit.u1-fit.u0<old.u1-old.u0+2)continue;
+                        // The first fit must already have verified the light text.
+                        if(!recovered_fit[i] || !adopt_polarity_fit(result.words[i],old,fit,fills,retry_band[k],width(search[i])))continue;
                         std::copy(std::begin(retry_search[k].xy),std::end(retry_search[k].xy),result.words[i].search_quad.begin());
                     }else {
-                        if(!shrunk && !outlined)continue;
+                        if(!adopt_polarity_fit(result.words[i],old,fit,fills,retry_band[k]))continue;
                         ++polarity_adopted;
                     }
                     final_fits[i]=fit;p.host_colors.get()[i]=retry_colors[k];recovered_fit[i]=true;
@@ -409,26 +383,8 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 throw std::runtime_error("Source color metadata is outside its range.");
             ++result.ink_fit_reasons[static_cast<unsigned>(fit.reason)];if(fit.fitted)++result.ink_gpu_fitted;
             word.fit_reason=static_cast<std::uint8_t>(fit.reason);
-            if(fit.fitted && fit.propagationComplete && (word.geometry_valid || !word.from_curve)) {
-                const auto& q=word.search_quad;const auto w=std::hypot(q[2]-double(q[0]),q[3]-double(q[1])),h=std::hypot(q[6]-double(q[0]),q[7]-double(q[1]));
-                // CPU/GPU hypot may differ by a final double ULP. Accept only
-                // a sub-micro-pixel numeric excess, then constrain to the exact
-                // local frame; this never clamps or invents a curved mapping.
-                constexpr double epsilon=1e-6;
-                if(w>0 && h>0 && fit.u0>=-epsilon && fit.u1<=w+epsilon && fit.v0>=-epsilon && fit.v1<=h+epsilon && fit.u1>fit.u0 && fit.v1>fit.v0) {
-                    for(int k=0;k<4;++k) { const double u=std::clamp(k==0||k==3?fit.u0:fit.u1,0.0,w)/w,v=std::clamp(k<2?fit.v0:fit.v1,0.0,h)/h;
-                        word.quad[k*2]=static_cast<float>(q[0]*(1-u)*(1-v)+q[2]*u*(1-v)+q[4]*u*v+q[6]*(1-u)*v);
-                        word.quad[k*2+1]=static_cast<float>(q[1]*(1-u)*(1-v)+q[3]*u*(1-v)+q[5]*u*v+q[7]*(1-u)*v); }
-                    word.ink_fitted=true;++result.ink_fitted;
-                }
-            }
-            if(!word.ink_fitted)word.geometry_valid=false;
-            if(word.reading_fallback)word.geometry_valid=qualified_flat_fallback(word,fit,image.width,image.height);
-            else if(!word.geometry_valid && word.independently_qualified_rectangle && !word.from_curve && !palette_confirmation_required[i])
-                // An unrelated refused ribbon must not permanently veto a
-                // separately recognized rectangle with a complete qualified
-                // fit in the original pixels. Never promote a warped word.
-                word.geometry_valid=qualified_unwarped_ink(word,fit,image.width,image.height);
+            apply_ink_fit(word,fit);if(word.ink_fitted)++result.ink_fitted;
+            qualify_drawn_geometry(word,fit,palette_confirmation_required[i],image.width,image.height);
             if(word.from_curve)++result.curved_words;if(!word.geometry_valid)++result.geometry_refusals;
         }
         // Decision 0026: how flat the paper is around each word's exported box, and
@@ -444,45 +400,24 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
         if(!result.words.empty()) {
             const auto ring_started=std::chrono::steady_clock::now();
             std::vector<gpu::Quad> boxes(result.words.size());std::vector<gpu::Colors> papers(result.words.size());
-            std::vector<gpu::InkMaskRequest> mask_requests;std::size_t mask_state{},mask_output{},fill_copy{};
+            std::vector<gpu::InkMaskRequest> mask_requests;CoverBudget budget;std::size_t fill_copy{};
             for(size_t i=0;i<result.words.size();++i) {
                 const auto& word=result.words[i];papers[i]=word.colors;
                 boxes[i].validWidth=word.geometry_valid && word.ink_fitted;
-                const auto geometry=bounded_reading_geometry(word.quad,image.width,image.height);
-                if(!geometry){papers[i].valid=0;continue;}
-                const auto& q=geometry->quad;float left=q[0],top=q[1],right=left,bottom=top;
-                for(int k=1;k<4;++k){left=std::min(left,q[2*k]);top=std::min(top,q[2*k+1]);right=std::max(right,q[2*k]);bottom=std::max(bottom,q[2*k+1]);}
-                // The native export's own pixel box (snapshot_native.hpp).
-                const float box[4]{static_cast<float>(std::ceil(double(left)-.5)),static_cast<float>(std::ceil(double(top)-.5)),
-                                   static_cast<float>(std::ceil(double(right)-.5)),static_cast<float>(std::ceil(double(bottom)-.5))};
-                std::copy(std::begin(box),std::end(box),boxes[i].xy);
+                const auto box=exported_box(word,image.width,image.height);
+                if(!box){papers[i].valid=0;continue;}
+                std::copy(box->begin(),box->end(),boxes[i].xy);
                 // Masks for words with measured colours only, inside fixed bounds; a
                 // word past them keeps no mask and the cover falls back to round 7's.
-                const int bx=static_cast<int>(box[0]),by=static_cast<int>(box[1]),bw=static_cast<int>(box[2])-bx,bh=static_cast<int>(box[3])-by;
-                const auto& measured=final_fits[i];
                 // The fixed arena can fill on dense pages. The immediate fit still
                 // supplies all numeric measurements; it cannot export a mask.
-                if((measured.maskOffset<0 && measured.sampleStep>0) || !ink_masks || word.colors.valid!=1 || bw<2 || bh<2 || mask_requests.size()>=maximum_ink_masks)continue;
-                // Round 9: anti-aliasing and an outline can reach past a tight box,
-                // and a detector box that was not fitted to the ink can cut a letter;
-                // the rectangle is the box plus a tenth of its height (2 to 6 pixels;
-                // a fifth plus 2, at most 16, when not fitted) and the outline width,
-                // inside the image.
-                const int outline=word.colors.has_outline==1?std::clamp(word.colors.outline_width,0,4):0;
-                const bool fitted=word.ink_fitted && word.geometry_valid;
-                const int pad=cover_pad_off?0:(fitted?std::clamp(bh/10+1,2,6):std::clamp(bh/5+2,3,16))+outline;
-                const int rx=std::max(0,bx-pad),ry=std::max(0,by-pad);
-                const int rw=std::min(static_cast<int>(image.width),bx+bw+pad)-rx,rh=std::min(static_cast<int>(image.height),by+bh+pad)-ry;
-                if(rw<bw || rh<bh || rw>static_cast<int>(InkCover::maximum_side) || rh>static_cast<int>(InkCover::maximum_side) ||
-                   static_cast<std::size_t>(rw)*rh>InkCover::maximum_area)continue;
-                int cell=std::clamp((bh+2)/4,3,12);
-                const auto cells=[&]{return ((rw+cell-1)/cell)*((rh+cell-1)/cell);};
-                while(cells()>gpu::ink_mask_max_cells)++cell;
-                const std::size_t area=static_cast<std::size_t>(rw)*rh,record=InkCover::header_bytes+static_cast<std::size_t>((rw+7)/8)*rh+static_cast<std::size_t>(cells())*3;
-                if(cell>static_cast<int>(InkCover::maximum_cell) || mask_state+area>ink_mask_state_bytes || mask_output+record>ink_mask_output_bytes)continue;
-                mask_requests.push_back({rx,ry,rw,rh,cell,static_cast<int>(mask_state),static_cast<int>(mask_output),static_cast<int>(i),measured.maskOffset,
-                                         bx-rx,by-ry,bw,bh,static_cast<int>(flat_paper_limit)});
-                mask_state+=area;mask_output+=(record+3)&~std::size_t{3};
+                const auto& measured=final_fits[i];
+                if((measured.maskOffset<0 && measured.sampleStep>0) || !ink_masks)continue;
+                const auto plan=plan_cover(word,*box,image.width,image.height,!cover_pad_off);
+                const auto state=static_cast<int>(budget.state),output=static_cast<int>(budget.output);
+                if(!plan || !budget.take(*plan))continue;
+                mask_requests.push_back({plan->x,plan->y,plan->width,plan->height,plan->cell,state,output,static_cast<int>(i),measured.maskOffset,
+                                         plan->inner_x,plan->inner_y,plan->inner_width,plan->inner_height,static_cast<int>(flat_paper_limit)});
             }
             p.uploads.copy(p.searches.get(),boxes,p.stream,"paper_ring_boxes");
             p.uploads.copy(p.colors.get(),papers,p.stream,"paper_ring_colors");
@@ -495,7 +430,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             if(!mask_requests.empty()) {
                 p.uploads.copy(p.ink_mask_requests.get(),mask_requests,p.stream,"ink_mask_requests");
                 gpu::InkMasks(image,p.ink_mask_requests.get(),static_cast<int>(mask_requests.size()),p.colors.get(),p.ink_mask_state.get(),p.ink_mask_output.get(),p.stream.get(),p.fit_mask_pool.get());
-                check(cudaMemcpyAsync(p.host_ink_mask_output.get(),p.ink_mask_output.get(),mask_output,cudaMemcpyDeviceToHost,p.stream.get()),"ink_mask_records");
+                check(cudaMemcpyAsync(p.host_ink_mask_output.get(),p.ink_mask_output.get(),budget.output,cudaMemcpyDeviceToHost,p.stream.get()),"ink_mask_records");
                 if(!cover_fill_off) {
                     // A masked pixel count never passes its rectangle, so this bounds the copy.
                     std::size_t bound{};int tallest{};
@@ -514,16 +449,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             std::copy_n(p.host_fits.get(),final_fits.size(),final_fits.begin());
             for(size_t i=0;i<result.words.size();++i){
                 auto& word=result.words[i];const auto& fit=final_fits[i];
-                if(word.geometry_valid && word.ink_fitted && !word.from_curve && fit.letters.count==word.text.size())
-                    word.letters=fit.letters;
-                if(word.geometry_valid && word.ink_fitted && fit.coreRgb) {
-                    word.seeded_core=true;
-                    for(int ch=0;ch<3;++ch) {
-                        const int shift=(2-ch)*8;
-                        word.colors.foreground[ch]=(fit.coreRgb>>shift)&255;
-                        if(fit.rimRgb)word.colors.outline[ch]=(fit.rimRgb>>shift)&255;
-                    }
-                }
+                apply_finished_ink(word,fit);
                 if(ink_observe)ink_observe(word,fit);
             }
             for(size_t i=0;i<result.words.size();++i) {
@@ -537,11 +463,9 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 const auto* record=p.host_ink_mask_output.get()+request.output;
                 if(record[5]!=InkCover::grown && record[5]!=InkCover::two_class && record[5]!=InkCover::thinned)continue;
                 auto& word=result.words[static_cast<size_t>(request.colors)];
-                InkCover cover;cover.width=static_cast<std::uint16_t>(request.width);cover.height=static_cast<std::uint16_t>(request.height);
-                cover.cell=static_cast<std::uint8_t>(request.cell);cover.kind=record[5];
-                cover.paper_insets=record[7];
-                cover.dx=static_cast<std::int16_t>(-request.innerX);cover.dy=static_cast<std::int16_t>(-request.innerY);
-                cover.box_width=static_cast<std::uint16_t>(request.innerWidth);cover.box_height=static_cast<std::uint16_t>(request.innerHeight);
+                auto cover=cover_frame({request.x,request.y,request.width,request.height,request.cell,
+                                        request.innerX,request.innerY,request.innerWidth,request.innerHeight});
+                cover.kind=record[5];cover.paper_insets=record[7];
                 const auto u16=[&](int at){return record[at]|(record[at+1]<<8);};
                 if(u16(0)!=request.width || u16(2)!=request.height || record[4]!=request.cell || record[6]>1 ||
                    static_cast<std::int16_t>(u16(8))!=cover.dx || static_cast<std::int16_t>(u16(10))!=cover.dy ||
@@ -552,18 +476,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 cover.grid.assign(record+InkCover::header_bytes+bit_bytes,record+InkCover::header_bytes+bit_bytes+grid_bytes);
                 const auto masked=cover.masked_pixels();
                 if(!masked)continue;
-                // Flat paper (decision 0026) or a background grid without visible
-                // steps travels as one colour.
-                std::array<int,3> low{255,255,255},high{},sum{};
-                for(size_t k=0;k<cover.grid.size();k+=3)for(int c=0;c<3;++c){low[c]=std::min<int>(low[c],cover.grid[k+c]);high[c]=std::max<int>(high[c],cover.grid[k+c]);sum[c]+=cover.grid[k+c];}
-                const bool uniform=high[0]-low[0]<=4 && high[1]-low[1]<=4 && high[2]-low[2]<=4;
-                const bool flat=word.paper_spread<=flat_paper_limit || uniform;
-                if(flat) {
-                    const auto cells=static_cast<int>(cover.grid.size()/3);
-                    std::array<std::uint8_t,3> one{};
-                    for(int c=0;c<3;++c)one[c]=static_cast<std::uint8_t>(word.paper_spread<=flat_paper_limit?word.colors.background[c]:(sum[c]+cells/2)/cells);
-                    cover.cell=0;cover.grid.assign(one.begin(),one.end());
-                }
+                const bool flat=flatten_cover(cover,word);
                 // Round 9: the per-pixel fill on paper that is not flat, planned on the
                 // GPU in request order while the packed buffer lasts; a word past it
                 // keeps the grid.
@@ -579,7 +492,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 word.ink_cover=std::make_shared<const InkCover>(std::move(cover));
             }
             if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"paper_ring_profile\",\"words\":%zu,\"mask_requests\":%zu,\"masked_words\":%u,\"filled_words\":%u,\"mask_bytes\":%zu,\"fill_bytes\":%zu,\"fill_copy\":%zu,\"state_bytes\":%zu,\"wait_ms\":%.6f,\"ms\":%.6f}\n",
-                result.words.size(),mask_requests.size(),masked_words,filled_words,mask_bytes,fill_bytes,fill_copy,mask_state,masks_ms,elapsed_ms(ring_started));
+                result.words.size(),mask_requests.size(),masked_words,filled_words,mask_bytes,fill_bytes,fill_copy,budget.state,masks_ms,elapsed_ms(ring_started));
             // Private: one numeric row per mask request (box, kind, masked pixels); no text.
             if(diagnostic_trace && on_isolated_test_desktop() && verified::flag(L"OKUREAD_TEST_MASK_ROWS"))
                 for(const auto& request:mask_requests) {

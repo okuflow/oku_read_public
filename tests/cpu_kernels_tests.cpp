@@ -1,4 +1,5 @@
 #include "ocr_kernels.hpp"
+#include "word_appearance_cases.hpp"
 #include "argmax.hpp"
 #include "packed_kernel_cases.hpp"
 #include "word_ink_cases.hpp"
@@ -95,6 +96,7 @@ int main() {
         passed=passed && okay;
     };
     packed_kernel_cases(context, kernels, check, "CPU");
+    word_appearance_cases(context, kernels);
     word_ink_cases([&](const std::vector<std::uint32_t>& image, int w, int h, std::span<const WordFrame> words) {
         const auto surface = context.create_storage_buffer(image.size() * 4);
         surface.upload(image.data(), image.size() * 4);

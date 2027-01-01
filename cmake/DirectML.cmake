@@ -16,7 +16,8 @@ if(NOT EXISTS "${OKUREAD_DIRECTML_SDK}/include/onnxruntime_cxx_api.h")
 endif()
 function(okuread_d3d12_ocr target)
   target_sources(${target} PRIVATE src/directml/context.cpp src/directml/engine.cpp
-    src/gpu/dictionary.cpp src/gpu/ocr_kernels.cpp src/gpu/ocr_tokens.cpp src/gpu/ocr_pipeline.cpp)
+    src/gpu/dictionary.cpp src/gpu/ocr_kernels.cpp src/gpu/ocr_tokens.cpp src/gpu/ocr_pipeline.cpp
+    src/gpu/word_kernels.cpp ${OKUREAD_WORD_SOURCES})
   target_compile_definitions(${target} PUBLIC OKUREAD_USE_DIRECTML=1 OKUREAD_USE_D3D12=1)
   target_include_directories(${target} PUBLIC src/directml src/gpu)
   target_include_directories(${target} SYSTEM PRIVATE "${OKUREAD_DIRECTML_SDK}/include")

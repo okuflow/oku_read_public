@@ -1,0 +1,6 @@
+#version 450
+// One word per workgroup.
+#define REQUEST RingRequest
+#include "word_buffers.glsl"
+#include "word_ring.glsl"
+void main() { measure_ring(p.first + int(gl_WorkGroupID.x)); }

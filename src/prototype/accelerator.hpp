@@ -9,8 +9,7 @@
 namespace okuread::prototype::accelerator {
 // Every backend is a separate ORP3 process. The app, decoder and other
 // workers never acquire its driver, SDK or inference-library dependencies.
-// The first four worker IDs are also stored settings and availability bits.
-// Automatic selects AMD HIP. It has no button of its own in Settings.
+// The worker IDs are also stored settings and availability bits.
 enum class Backend : unsigned { unknown, tensorrt, directml, vulkan, cpu, amd };
 struct Build {
     bool tensorrt{}, directml{}, vulkan{}, cpu{}, amd{};
@@ -23,7 +22,6 @@ struct Worker {
     std::wstring_view diagnostic;
     WorkflowFailure missing_device;
     bool wake_hints;
-    constexpr bool selectable() const noexcept { return backend!=Backend::amd; }
 };
 inline constexpr Worker tensor{Backend::tensorrt,&Build::tensorrt,L"oku_read_worker.exe",L"nvcuda.dll",
                                L"CUDA, TensorRT",WorkflowFailure::nvidia_gpu,true};
@@ -115,7 +113,7 @@ constexpr auto candidates(Build build, bool fixture, unsigned preferred=0) noexc
     // example after a driver removal) keeps the remaining automatic order.
     if (!fixture && preferred) {
         for (std::size_t i=1; i<result.size(); ++i) {
-            if (!result[i] || !result[i]->selectable() || static_cast<unsigned>(result[i]->backend)!=preferred) continue;
+            if (!result[i] || static_cast<unsigned>(result[i]->backend)!=preferred) continue;
             const auto* first=result[i];
             for (; i; --i) result[i]=result[i-1];
             result[0]=first;

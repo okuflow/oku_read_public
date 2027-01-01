@@ -9,6 +9,7 @@
 #include "context.hpp"
 #include "engine.hpp"
 #include "ocr_kernels.hpp"
+#include "word_appearance_cases.hpp"
 #include "packed_kernel_cases.hpp"
 #include "word_ink_cases.hpp"
 #ifdef _WIN32
@@ -272,6 +273,7 @@ void test_ocr_kernels(const Context& ctx) {
     using namespace okuread::gpu_ocr;
     OcrKernels kernels(ctx);
     packed_kernel_cases(ctx, kernels, check, "DirectML");
+    word_appearance_cases(ctx, kernels);
     word_ink_cases([&](const std::vector<std::uint32_t>& image, int w, int h, std::span<const WordFrame> words) {
         const auto surface = ctx.create_storage_buffer(image.size() * 4);
         surface.upload(image.data(), image.size() * 4);

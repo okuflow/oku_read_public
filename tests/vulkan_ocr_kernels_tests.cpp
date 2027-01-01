@@ -17,6 +17,7 @@
 #ifdef OKUREAD_HAS_NCNN
 #include "ncnn_engine.hpp"
 #include "ocr_pipeline.hpp"
+#include "word_appearance_cases.hpp"
 #include <okuread/ocr/artifacts.hpp>
 #include <filesystem>
 #include <fstream>
@@ -788,6 +789,9 @@ void run_on_device(const ContextOptions& options, const char* tag) {
     test_rectify_and_argmax(ctx, kernels, tag);
     test_batches(ctx, kernels, tag);
     packed_kernel_cases(ctx, kernels, check, tag);
+#ifdef OKUREAD_HAS_NCNN
+    word_appearance_cases(ctx, kernels);
+#endif
     word_ink_cases([&](const std::vector<std::uint32_t>& image, int w, int h, std::span<const WordFrame> words) {
         const auto surface = ctx.create_storage_buffer(image.size() * 4);
         surface.upload(image.data(), image.size() * 4);

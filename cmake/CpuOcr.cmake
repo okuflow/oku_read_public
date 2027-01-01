@@ -1,6 +1,7 @@
+include("${CMAKE_CURRENT_LIST_DIR}/WordKernels.cmake")
 add_library(oku_read_cpu_ocr STATIC
-  src/cpu/engine.cpp src/cpu/kernels.cpp src/gpu/ocr_tokens.cpp
-  src/gpu/ocr_pipeline.cpp src/gpu/dictionary.cpp)
+  src/cpu/engine.cpp src/cpu/kernels.cpp src/cpu/word_kernels.cpp src/gpu/ocr_tokens.cpp
+  src/gpu/ocr_pipeline.cpp src/gpu/dictionary.cpp ${OKUREAD_WORD_SOURCES})
 target_sources(oku_read_cpu_ocr PRIVATE src/cpu/argmax.cpp)
 # Compile only the specialized translation units with a higher ISA. The
 # compiler target, not the build machine, decides which variants exist.

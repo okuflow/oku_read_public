@@ -9,8 +9,7 @@
 #include "reading_geometry.hpp"
 #include "clock_request.hpp"
 #include "analysis_options.hpp"
-#include "line_appearance.hpp"
-#include "peripheral_ink.hpp"
+#include "word_appearance.hpp"
 #include <okuread/prototype/text_style.hpp>
 #include <okuread/prototype/snapshot_limits.hpp>
 #include "verified_cache.hpp"
@@ -18,7 +17,6 @@
 #include "candidate_merge.hpp"
 #include "isolated_desktop.hpp"
 #include <okuread/ocr/install_paths.hpp>
-#include "paper_cover.hpp"
 #include <okuread/display/geometry.hpp>
 #include <algorithm>
 #include <atomic>
@@ -39,11 +37,6 @@ namespace okuread::prototype {
 
 FILE* diagnostic_output();
 constexpr size_t maximum_text_bytes = 2 * 1024 * 1024;
-constexpr size_t maximum_ink_masks = 4096;
-constexpr size_t ink_mask_state_bytes = 4ULL * 1024 * 1024;
-constexpr size_t ink_mask_output_bytes = 2ULL * 1024 * 1024;
-constexpr size_t ink_fill_packed_bytes = 2ULL * 1024 * 1024;
-constexpr size_t speculative_ink_limit = 512;
 inline constexpr std::array<float, 8> probability_thresholds{
     .00001F, .0001F, .0005F, .005F, .05F, .1F, .2F, .3F
 };

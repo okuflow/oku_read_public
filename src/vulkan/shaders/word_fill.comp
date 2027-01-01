@@ -1,0 +1,7 @@
+#version 450
+// One band of one word per workgroup.
+#define REQUEST CoverRequest
+#define WORD_COVER
+#include "word_buffers.glsl"
+#include "word_fill.glsl"
+void main() { fill_word(p.first + int(gl_WorkGroupID.x), int(gl_WorkGroupID.y)); }

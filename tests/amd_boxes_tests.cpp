@@ -1,6 +1,7 @@
-// Generated probability maps only. Exercise the AMD cooperative box shader
+// Generated data only. Exercise the AMD cooperative box shader
 // through the worker's actual six passes, offsets, barriers and readback.
 #include "ocr_kernels.hpp"
+#include "word_appearance_cases.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,8 +20,24 @@ void check(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
+void adapter_order() {
+    using Vendor = directml::Context::Vendor;
+    using Candidate = Vendor::Candidate;
+    constexpr std::uint32_t radeon = 0x1002, intel = 0x8086, nvidia = 0x10de;
+    const Vendor automatic{.id = radeon}, chosen{.id = radeon, .integrated = true};
+    for (const auto display : {intel, nvidia}) {
+        check(automatic.candidate(display, true) == Candidate::skip && chosen.candidate(display, true) == Candidate::skip,
+              "A different display vendor must not start HIP discovery.");
+        check(Vendor{}.candidate(display, true) == Candidate::any, "DirectML must remain vendor independent.");
+    }
+    check(automatic.candidate(radeon, true) == Candidate::any, "Primary Radeon should be eligible.");
+    check(automatic.candidate(radeon, false) == Candidate::discrete_only, "Secondary discrete Radeon must be considered.");
+    check(chosen.candidate(radeon, false) == Candidate::any, "An explicit choice must allow integrated Radeon graphics.");
+}
+
 void exercise(const directml::Context& context) {
     const gpu_ocr::OcrKernels kernels(context);
+    gpu_ocr::word_appearance_cases(context, kernels);
     std::vector<float> probabilities(2 * pixels);
     // Five roots in the same workgroup, including the floats immediately
     // below and above the decision threshold. Each area is a power of two.
@@ -72,7 +89,9 @@ void exercise(const directml::Context& context) {
 
 int main() {
     try {
-        const okuread::directml::Context context({}, 0x1002);
+        adapter_order();
+        const okuread::directml::Context context({}, {.id = 0x1002, .integrated = true});
+        check(context.device_info().vendor_id == 0x1002, "Expected Radeon compute adapter.");
         exercise(context);
         return 0;
     } catch (const okuread::directml::NoDeviceError& e) {

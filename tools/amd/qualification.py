@@ -21,11 +21,12 @@ GPU_TESTS = ("amd_boxes", "amd_graph", "amd_hip_runtime", "amd_interop", "amd_la
 # shared text rules. They run on the CPU, the same in every worker, so tests
 # with DirectML or CUDA cover them.
 CARD = ("include/okuread/amd_", "src/amd", "src/cpu/model_pins.hpp", "src/directml/", "src/gpu/",
-        "src/prototype/recognition_schedule.hpp", "src/vulkan/shaders/", "tools/amd/", "tools/directml/")
+        "src/prototype/recognition_schedule.hpp", "src/prototype/word_appearance.hpp",
+        "src/vulkan/shaders/", "tools/amd/", "tools/directml/")
 # Of the shared build rules, only the settings of these targets and of the
 # compiler matter here.
 SHARED_CMAKE = ("CMakeLists.txt", "cmake/Native.cmake")
-WHOLE_CMAKE = ("cmake/Amd.cmake", "cmake/Core.cmake", "cmake/DirectMLShaders.cmake")
+WHOLE_CMAKE = ("cmake/Amd.cmake", "cmake/Core.cmake", "cmake/DirectMLShaders.cmake", "cmake/WordKernels.cmake")
 RELEVANT = re.compile(r"\w+ ?\( ?(?:oku_read_(?:amd|core|monitors|native_decoder|reading|warnings)\b|"
                       r"CMAKE_(?:CXX|MSVC|INTERPROCEDURAL))")
 
@@ -97,8 +98,10 @@ def build_sources(build):
     if sum("(VALID)" in line for line in lines) != len(objects):
         raise ValueError("Build the AMD worker first. Its header list is missing or out of date.")
     paths = inputs + [line.strip() for line in lines if line.startswith("    ")]
-    tracked = set(subprocess.run(["git", "-C", str(ROOT), "ls-files"], check=True, capture_output=True,
-                                 text=True).stdout.splitlines())
+    # New source files can be compiled and qualified before they are staged.
+    files = subprocess.run(["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
+                           check=True, capture_output=True, text=True)
+    tracked = set(files.stdout.splitlines())
     found = set()
     for path in paths:
         path = Path(path) if Path(path).is_absolute() else Path(build) / path
