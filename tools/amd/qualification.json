@@ -124,7 +124,7 @@
     "src/vulkan/shaders/word_fill.comp": "b73faf7efe4dc8e2fae9b2bd8551c746920340b54c25cc6f5515d7c656e83567",
     "src/vulkan/shaders/word_fill.glsl": "230b24b7a809e807c7f7b6de7eea98e6bd1917ad8752266dc7068fbf21655d64",
     "src/vulkan/shaders/word_finish.comp": "6c9047ad03cfc10a42b73aeeb4a247a336b1c595e78fcd9faf5a0a55d7ef2d14",
-    "src/vulkan/shaders/word_finish.glsl": "98c4626788f79eaf36077c0f25e668f3bac79b71ab22b7e7a33f4eea71e9ff34",
+    "src/vulkan/shaders/word_finish.glsl": "a6ab34c73a4f9329ee175945c08648d2a2cbaa149cbe9cec299fce972862ec1c",
     "src/vulkan/shaders/word_fit.comp": "32b6d2cb192cb3007031bafd2f6ce8673c01f00bbd13d57fe7a11c4758d21a35",
     "src/vulkan/shaders/word_fit.glsl": "b94e71fa7326119ad1e3c95611d6c6d28da1a2c9b246622c7fea280ecf37a93c",
     "src/vulkan/shaders/word_fit_common.glsl": "39544911883373adf37fd599a0d7feb5d2b74f85eaa189f3f268856e00e6c3f8",
